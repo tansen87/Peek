@@ -56,7 +56,7 @@ crates/large-text-core/     纯文件引擎:零 UI、零 GPUI 依赖(edition 202
   src/replacer.rs             流式替换
   src/encoding_utils.rs       UTF-16 换行判定等
 crates/peek-app/            GPUI 应用(包名 peek,edition 2024)
-  src/main.rs                 进程入口:日志、窗口、键位、托盘
+  src/main.rs                 进程入口:日志、窗口、键位、托盘;`#![windows_subsystem = "windows"]` 让双击 exe 不再挂一个黑窗口(从终端启动仍继承 stderr,`RUST_LOG` 照常可见)
   src/lib.rs                  模块导出、actions! 声明、Focusable/Render
   src/app.rs                  PeekApp 全部状态 + 开文件/取窗/标签/标题
   src/actions.rs              面板开关、搜索、跳转、换编码、替换 + Matcher

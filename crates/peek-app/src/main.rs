@@ -4,6 +4,13 @@
 //! logging, the GPUI application, key bindings, the first window — so the view
 //! and engine code stays testable.
 
+// Peek is a desktop app, not a console tool: Windows gives every
+// console-subsystem process a console window, and double-clicking the exe then
+// leaves a black rectangle sitting behind the viewer. A GUI-subsystem process
+// still inherits the standard handles it was started with, so `cargo run` and
+// any launch from a terminal keep printing `RUST_LOG` output.
+#![windows_subsystem = "windows"]
+
 use gpui_kit::*;
 
 use peek::{CloseTab, Find, GotoLine, OpenFile, PeekApp, Replace, ToggleTheme};
