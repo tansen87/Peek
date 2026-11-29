@@ -124,7 +124,7 @@ impl PeekApp {
           .ghost()
           .small()
           .label("打开")
-          .tooltip("打开文件  Ctrl+O")
+          .tooltip("Ctrl+O")
           .on_click(cx.listener(|this, _, window, cx| this.pick_file(window, cx))),
       )
       .child(
@@ -132,7 +132,7 @@ impl PeekApp {
           .ghost()
           .small()
           .label("查找")
-          .tooltip("查找  Ctrl+F")
+          .tooltip("Ctrl+F")
           .disabled(!has_doc)
           .on_click(cx.listener(|this, _, window, cx| {
             this.toggle_panel(Panel::Find, window, cx)
@@ -143,7 +143,7 @@ impl PeekApp {
           .ghost()
           .small()
           .label("替换")
-          .tooltip("替换  Ctrl+H")
+          .tooltip("Ctrl+H")
           .disabled(!has_doc)
           .on_click(cx.listener(|this, _, window, cx| {
             this.toggle_panel(Panel::Replace, window, cx)
@@ -154,7 +154,7 @@ impl PeekApp {
           .ghost()
           .small()
           .label("跳转")
-          .tooltip("转到行  Ctrl+G")
+          .tooltip("Ctrl+G")
           .disabled(!has_doc)
           .on_click(cx.listener(|this, _, window, cx| {
             this.toggle_panel(Panel::Goto, window, cx)
@@ -182,7 +182,7 @@ impl PeekApp {
           .ghost()
           .small()
           .icon(if is_dark { IconName::Sun } else { IconName::Moon })
-          .tooltip(if is_dark { "切到浅色  Ctrl+T" } else { "切到深色  Ctrl+T" })
+          .tooltip(if is_dark { "Ctrl+T" } else { "Ctrl+T" })
           .on_click(cx.listener(|_, _, _, cx| {
             theme::toggle(cx);
             cx.notify();

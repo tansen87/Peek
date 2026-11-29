@@ -113,23 +113,18 @@ pub fn open(
                     cx.notify();
                   },
                 ))
-                // Only the search understands patterns: `replace_text` streams
-                // literal matches through the file, so a regex box here would
-                // promise something the replace path cannot do.
-                .when(panel == Panel::Find, |this| {
-                  this.child(flag(
-                    "peek-regex",
-                    "peek-regex-label",
-                    "正则表达式",
-                    use_regex,
-                    muted,
-                    weak.clone(),
-                    |app, value, _, cx| {
-                      app.use_regex = value;
-                      cx.notify();
-                    },
-                  ))
-                }),
+                .child(flag(
+                  "peek-regex",
+                  "peek-regex-label",
+                  "正则表达式",
+                  use_regex,
+                  muted,
+                  weak.clone(),
+                  |app, value, _, cx| {
+                    app.use_regex = value;
+                    cx.notify();
+                  },
+                )),
             )
             .child(div().h(px(1.)).w_full().bg(border))
             .child(
@@ -192,7 +187,7 @@ pub fn open(
             )
             .when(panel == Panel::Replace, |this| {
               this.child(
-                Label::new("替换会写回磁盘：先备份为 .bak, 再原子改名")
+                Label::new("替换会写回磁盘：先备份为 .bak, 再原子改名; 正则可用 $1 引用分组")
                   .text_xs()
                   .text_color(muted),
               )

@@ -127,6 +127,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 - `line_count()` 把**结尾换行之后的位置也算一行**:20 行文本 → 21.而 `get_lines` 在文件末尾没有字节可读,**不会**造出那一行.所以"整文件都在一个窗口里"时 `lines.len()` 合法地比 `line_count` 少 1.
 - 这是**故意的既有契约**,被两处测试钉着:`text_ops::tests::get_lines_*`("only the lines that exist come back")与 `views::tests::opens_a_file_into_the_grid`(断言 `line_count == 41` 但 `lines.len() == 40`).**不要为了"对齐"去给 `get_lines` 补空行**,那会让上述测试和 `list_len()` 语义同时崩.
 - 上面那条不成对的 1 行,正是历史 bug 的源头(§9 坑 2),守卫写在 `ensure_range` 里,不在引擎里.
+- 替换走 `text_ops::replace_text` → `session::perform_streaming_replace`:逐行读写临时文件、`.bak` 兜底、原子改名;**行**是匹配单位,正则不跨行;`use_regex=true` 时在 `perform_streaming_replace` 里编译一次 `Regex` 并在每行上跑 `replace_all`/`replace`.
 
 ---
 
@@ -231,7 +232,8 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 - 主题选择、最近打开列表**不持久化**;每次启动固定浅色(`main.rs` 里 `install(cx, ThemeMode::Light)`),`Ctrl+T` 可切到深色但重启会回到浅色.
 - 全局快捷键未重新实现(旧 Tauri 插件装了但前端从未注册,等于零成本丢弃).
 - 「关标签页」没有键盘路径(§7 的 `CloseTab` 命名坑).
-- **替换只有「全部替换」,且是字面匹配**:`replace_text` 固定 `replace_all = true`、`perform_streaming_replace` 不分正则.所以替换对话框里没有「当前窗口 / 整个文件」(范围对"整文件重写"无意义),也没有「正则表达式」勾选——只留了真正生效的「区分大小写」.要做正则替换得改 `session::perform_streaming_replace` 的分块匹配逻辑.
+- **替换只有「全部替换」**(`replace_text` 固定 `replace_all = true`),所以替换对话框里没有「当前窗口 / 整个文件」——范围对"整文件重写"没有意义;`use_regex` 与「区分大小写」都真正生效.
+- **替换是逐行匹配的**:`perform_streaming_replace` 用 `reader.lines()`,正则**不能跨行**(与搜索的命中单位一致).替换串在正则模式下支持 `$1` / `${name}` 引用分组,字面模式不动 `$`.正则写错时错误从 `InvalidInput` 冒到状态栏「替换失败: …」.计数是"被改动的行数",不是命中次数.
 - 横向滚动会带着行号列一起左移(`uniform_list` 只有一个滚动面,行号是行的一部分).要固定行号列得拆成两条列表共用一个滚动句柄,尚未做.
 - `docs/` 下两份迁移方案描述的是已删除的旧栈,不能当作现状依据.
 

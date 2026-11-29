@@ -587,6 +587,43 @@ fn closing_a_background_tab_keeps_the_surviving_one_active(cx: &mut TestAppConte
   teardown(&mut cx);
 }
 
+/// The regex switch now reaches the replace path: capture groups expand in the
+/// replacement, and the whole-file rewrite happens through the same streaming
+/// pass the literal replace uses.
+#[gpui_kit::test]
+fn regex_replace_rewrites_capture_groups(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("regex-replace.txt");
+  std::fs::write(&path, "user=ana\nnote\ndate=2026-11-29\n").unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+
+  app.update_in(&mut cx, |app, window, cx| {
+    app
+      .query
+      .update(cx, |state, cx| state.set_value(r"user=(\w+)", window, cx));
+    app
+      .replacement
+      .update(cx, |state, cx| state.set_value("name:$1", window, cx));
+    app.use_regex = true;
+    app.case_sensitive = true;
+    app
+      .replace_matches_blocking(window, cx)
+      .expect("a valid pattern should replace");
+  });
+
+  assert_eq!(
+    std::fs::read_to_string(&path).unwrap(),
+    "name:ana\nnote\ndate=2026-11-29\n",
+    "only the matching line changed, and the group expanded"
+  );
+  app.update(&mut cx, |app, _| {
+    assert!(app.status.contains('1'), "status: {:?}", app.status);
+  });
+  teardown(&mut cx);
+}
+
 #[gpui_kit::test]
 fn replace_rewrites_the_file_and_reloads_the_grid(cx: &mut TestAppContext) {
   let dir = temp_dir();
@@ -909,9 +946,10 @@ fn every_button_style_has_a_visible_colour(cx: &mut TestAppContext) {
 }
 
 /// "当前窗口 / 整个文件" answer where to search; a replace always rewrites the
-/// whole file (`text_ops::replace_text(.., replace_all = true, ..)`), and the
-/// replace itself streams literal matches, so neither the scope pair nor the
-/// regex flag has anything to change in that dialog.
+/// whole file (`text_ops::replace_text(.., replace_all = true, ..)`), so the
+/// scope pair has nothing to change in that dialog. The two flags it keeps do
+/// apply: case sensitivity and, since the streaming replace gained a regex
+/// path, patterns.
 #[gpui_kit::test]
 fn the_replace_dialog_offers_only_the_replace_action(cx: &mut TestAppContext) {
   let (app, mut cx) = boot(cx);
@@ -946,7 +984,7 @@ fn the_replace_dialog_offers_only_the_replace_action(cx: &mut TestAppContext) {
     });
 
   assert!(!scope_present, "a replace has no scope to choose");
-  assert!(!regex_present, "replace matches literally; the box would lie");
+  assert!(regex_present, "patterns apply to replace");
   assert!(case_present, "case sensitivity does apply to replace");
   assert_eq!(
     replace_right, find_right,

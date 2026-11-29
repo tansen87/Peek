@@ -301,11 +301,26 @@ pub fn perform_streaming_replace(
   replace_all: bool,
   case_sensitive: bool,
   encoding: &'static Encoding,
+  use_regex: bool,
 ) -> std::io::Result<u32> {
   if search.is_empty() {
     fs::copy(input_path, output_path)?;
     return Ok(0);
   }
+
+  // Built once for the whole pass. Matching is line by line — the same unit the
+  // search engine reports hits in — so a pattern never spans a newline, and a
+  // GB-sized file costs no more than one compiled regex.
+  let pattern = if use_regex {
+    Some(
+      regex::RegexBuilder::new(search)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?,
+    )
+  } else {
+    None
+  };
 
   let input_file = File::open(input_path)?;
   let decoder = DecodeReaderBytesBuilder::new()
@@ -321,23 +336,24 @@ pub fn perform_streaming_replace(
 
   for line_result in reader.lines() {
     let line = line_result?;
-    let new_line = if !replaced_first || replace_all {
-      let (processed, did_replace) = replace_in_line(
+    let done = !replace_all && replaced_first;
+    let (processed, did_replace) = match &pattern {
+      Some(re) if !done => regex_replace_in_line(re, &line, replace, replace_all, &mut replaced_first),
+      Some(_) => (line, false),
+      None if done => (line, false),
+      None => replace_in_line(
         &line,
         search,
         replace,
         replace_all,
         case_sensitive,
         &mut replaced_first,
-      );
-      if did_replace {
-        count += 1;
-      }
-      processed
-    } else {
-      line
+      ),
     };
-    writeln!(writer, "{new_line}")?;
+    if did_replace {
+      count += 1;
+    }
+    writeln!(writer, "{processed}")?;
   }
 
   writer.flush()?;
@@ -393,6 +409,28 @@ pub fn replace_in_line(
       None => (line.to_string(), false),
     }
   }
+}
+
+/// Regex replacement for one line.
+///
+/// In the replacement string `$1` / `${name}` expand to capture groups, which is
+/// what the `regex` crate does for `&str` replacements; literal mode leaves `$`
+/// alone.
+fn regex_replace_in_line(
+  pattern: &regex::Regex,
+  line: &str,
+  replace: &str,
+  replace_all: bool,
+  replaced_first: &mut bool,
+) -> (String, bool) {
+  if pattern.find(line).is_none() {
+    return (line.to_string(), false);
+  }
+  if replace_all {
+    return (pattern.replace_all(line, replace).into_owned(), true);
+  }
+  *replaced_first = true;
+  (pattern.replace(line, replace).into_owned(), true)
 }
 
 /// Human readable size, same thresholds as the React status bar.
@@ -485,6 +523,54 @@ mod tests {
     let (line, hit) = replace_in_line("Foo foo FOO", "foo", "bar", true, false, &mut first);
     assert!(hit);
     assert_eq!(line, "bar bar bar");
+  }
+
+  #[test]
+  fn streaming_replace_supports_regex_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.txt");
+    let output = dir.path().join("out.txt");
+    std::fs::write(&input, "user=ana\nnote\nuser=bob\n").unwrap();
+
+    let count = perform_streaming_replace(
+      &input,
+      &output,
+      r"user=(\w+)",
+      "name:$1",
+      true,
+      true,
+      encoding_rs::UTF_8,
+      true,
+    )
+    .unwrap();
+
+    assert_eq!(count, 2, "one count per line that changed");
+    assert_eq!(
+      std::fs::read_to_string(&output).unwrap(),
+      "name:ana\nnote\nname:bob\n"
+    );
+  }
+
+  #[test]
+  fn streaming_replace_rejects_a_bad_pattern() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.txt");
+    let output = dir.path().join("out.txt");
+    std::fs::write(&input, "anything\n").unwrap();
+
+    let error = perform_streaming_replace(
+      &input,
+      &output,
+      "a(b",
+      "x",
+      true,
+      true,
+      encoding_rs::UTF_8,
+      true,
+    )
+    .expect_err("an unbalanced group is not a pattern");
+
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
   }
 
   #[test]

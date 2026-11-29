@@ -316,6 +316,7 @@ impl PeekApp {
       true,
       self.case_sensitive,
       encoding.as_deref(),
+      self.use_regex,
     );
     let count = match replaced {
       Ok(count) => count,
@@ -392,6 +393,7 @@ impl PeekApp {
     }
     let replacement = self.replacement.read(cx).value().to_string();
     let case_sensitive = self.case_sensitive;
+    let use_regex = self.use_regex;
     let encoding = self.active_tab().map(|t| t.encoding.to_string());
 
     let mut sessions = std::mem::take(&mut self.sessions);
@@ -409,6 +411,7 @@ impl PeekApp {
             true,
             case_sensitive,
             encoding.as_deref(),
+            use_regex,
           );
           if replaced.is_err() {
             return (sessions, replaced.map(|c| (c, None)));

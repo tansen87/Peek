@@ -225,6 +225,7 @@ pub fn replace_text(
   replace_all: bool,
   case_sensitive: bool,
   encoding: Option<&str>,
+  use_regex: bool,
 ) -> anyhow::Result<u32> {
   if !path.exists() {
     anyhow::bail!("文件不存在");
@@ -247,6 +248,7 @@ pub fn replace_text(
     replace_all,
     case_sensitive,
     encoding,
+    use_regex,
   )
   .map_err(|e| anyhow::anyhow!("替换失败: {e}"))?;
 
@@ -395,7 +397,7 @@ NEEDLE");
     let mut sessions = SessionStore::new();
     let _ = sessions.reopen(&path, None).unwrap();
 
-    let count = replace_text(&mut sessions, &path, "hello", "hi", true, true, None).unwrap();
+    let count = replace_text(&mut sessions, &path, "hello", "hi", true, true, None, false).unwrap();
     assert_eq!(count, 2);
     assert_eq!(fs::read_to_string(&path).unwrap(), "hi world\nhi there\n");
     assert!(sessions.is_empty(), "replace releases the mapping");
@@ -406,7 +408,7 @@ NEEDLE");
   fn replace_first_stops_after_one_line() {
     let (_file, path) = temp_file("x\nx\nx");
     let mut sessions = SessionStore::new();
-    let count = replace_text(&mut sessions, &path, "x", "y", false, true, None).unwrap();
+    let count = replace_text(&mut sessions, &path, "x", "y", false, true, None, false).unwrap();
     assert_eq!(count, 1);
     assert_eq!(fs::read_to_string(&path).unwrap(), "y\nx\nx\n");
   }
@@ -422,6 +424,7 @@ NEEDLE");
       true,
       true,
       None,
+      false,
     );
     assert!(err.is_err());
   }
