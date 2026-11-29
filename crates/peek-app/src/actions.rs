@@ -39,18 +39,23 @@ impl PeekApp {
   /// asked for.
   pub fn open_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
     self.panel = panel;
-    if panel == Panel::Encoding {
-      self.preselect_encoding(window, cx);
+    if panel.is_strip() {
+      // The strip is part of this view, so opening it is just focus: no dialog,
+      // nothing to dismiss, the grid keeps its scroll position and stays live.
+      let handle = match panel {
+        Panel::Goto => self.goto_line.read(cx).focus_handle(cx),
+        _ => self.query.read(cx).focus_handle(cx),
+      };
+      handle.focus(window, cx);
+      cx.notify();
+      return;
     }
+
+    self.preselect_encoding(window, cx);
     // Hand the dialog what it needs as values. Reading the entity back inside
     // `find_panel::open` would double-borrow this very `&mut self`.
     let data = crate::views::find_panel::PanelContext {
-      query: self.query.clone(),
-      replacement: self.replacement.clone(),
-      goto: self.goto_line.clone(),
       encoding_select: self.encoding_select.clone(),
-      case_sensitive: self.case_sensitive,
-      use_regex: self.use_regex,
     };
     let weak = cx.entity().downgrade();
     crate::views::find_panel::open(panel, weak, data, window, cx);
@@ -61,8 +66,14 @@ impl PeekApp {
     if self.panel == Panel::None {
       return;
     }
+    let was_strip = self.panel.is_strip();
     self.panel = Panel::None;
     window.close_all_dialogs(cx);
+    if was_strip {
+      // The strip's input held the caret; with the strip gone the keyboard
+      // belongs to the grid again, or the next Ctrl+F would land nowhere.
+      self.focus_handle.focus(window, cx);
+    }
     cx.notify();
   }
 
@@ -137,6 +148,7 @@ impl PeekApp {
 
     self.total_matches = matches.len();
     self.matches = matches;
+    self.current_match = 0;
     self.scope = SearchScope::Visible;
     self.status = match self.total_matches {
       0 => "当前窗口没有匹配".into(),
@@ -186,6 +198,7 @@ impl PeekApp {
             Ok((total, matches)) => {
               this.total_matches = total;
               this.matches = matches;
+              this.current_match = 0;
               this.scope = SearchScope::WholeFile;
               this.status = match total {
                 0 => "整个文件没有匹配".into(),
@@ -217,32 +230,31 @@ impl PeekApp {
   pub fn clear_search(&mut self, cx: &mut Context<Self>) {
     self.matches.clear();
     self.total_matches = 0;
+    self.current_match = 0;
     self.status = SharedString::default();
     cx.notify();
   }
 
   pub fn goto_line_number(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
-    let Some(total) = self.active_tab().map(|t| t.line_count) else {
-      return;
-    };
-    let target = line.clamp(1, total.max(1));
-    let row = target - 1;
-    self.scroll.scroll_to_item_strict(row, ScrollStrategy::Center);
+    self.reveal_line(line, window, cx);
     self.panel = Panel::None;
     window.close_all_dialogs(cx);
-
-    // Only re-read when the row is outside the current window; otherwise the
-    // scroll is enough and no IO happens at all.
-    let covered = self.window_start..self.window_start + self.lines.len();
-    if !covered.contains(&row) {
-      let keep_matches = self.matches.clone();
-      let keep_scope = self.scope;
-      self.load_window(row.saturating_sub(crate::session::MAX_LINES_PER_REQUEST / 4), window, cx);
-      self.matches = keep_matches;
-      self.scope = keep_scope;
-    }
-    self.status = format!("第 {target} 行").into();
     cx.notify();
+  }
+
+  /// Move to the next (`delta > 0`) or previous hit and keep the bar open.
+  ///
+  /// Wraps at both ends: in a 40-hit search the useful motion is "keep going",
+  /// not "stop at the last one and press the other arrow".
+  pub fn step_match(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+    if self.matches.is_empty() {
+      return;
+    }
+    let total = self.matches.len() as isize;
+    let next = (self.current_match as isize + delta).rem_euclid(total);
+    self.current_match = next as usize;
+    let line = self.matches[self.current_match].line_number;
+    self.reveal_line(line, window, cx);
   }
 
   pub fn apply_encoding(&mut self, encoding: SharedString, window: &mut Window, cx: &mut Context<Self>) {

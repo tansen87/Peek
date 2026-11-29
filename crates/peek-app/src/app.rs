@@ -140,6 +140,9 @@ pub struct PeekApp {
 
   pub matches: Vec<SearchMatch>,
   pub total_matches: usize,
+  /// Which hit `Enter` is standing on, 0-based. The find bar reads it for
+  /// `3 / 40`, and it is what makes `Enter` step instead of restart.
+  pub current_match: usize,
   pub scope: SearchScope,
 
   pub panel: Panel,
@@ -173,6 +176,19 @@ pub struct PeekApp {
   _enter_replace: Subscription,
   _enter_goto: Subscription,
   _encoding_pick: Subscription,
+}
+
+impl Panel {
+  /// Whether this panel lives in the strip above the grid instead of a modal.
+  ///
+  /// Find, replace and go-to-line are the same act — name something and jump to
+  /// it — performed constantly while reading. A modal covers the very lines
+  /// being searched and traps focus, so they live in a bar that costs one row
+  /// of height and leaves the grid usable. Encoding rewrites the whole session
+  /// from a list, happens once per file, and stays a dialog.
+  pub fn is_strip(self) -> bool {
+    matches!(self, Panel::Find | Panel::Replace | Panel::Goto)
+  }
 }
 
 impl PeekApp {
@@ -232,6 +248,7 @@ impl PeekApp {
       use_regex: false,
       matches: Vec::new(),
       total_matches: 0,
+      current_match: 0,
       scope: SearchScope::Visible,
       panel: Panel::None,
       busy: false,
@@ -272,6 +289,31 @@ impl PeekApp {
   pub fn line_at(&self, ix: usize) -> Option<&str> {
     let local = ix.checked_sub(self.window_start)?;
     self.lines.get(local).map(|s| s.as_str())
+  }
+
+  /// Bring `line` (1-based) into view, loading its window if the list has
+  /// scrolled away from it, and leave the open panel alone.
+  ///
+  /// Separate from `goto_line_number` because stepping through hits must not
+  /// close the find bar the way a one-shot jump from the results list does.
+  pub fn reveal_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
+    let Some(total) = self.active_tab().map(|t| t.line_count) else {
+      return;
+    };
+    let target = line.clamp(1, total.max(1));
+    let row = target - 1;
+    self.scroll.scroll_to_item_strict(row, ScrollStrategy::Center);
+
+    let covered = self.window_start..self.window_start + self.lines.len();
+    if !covered.contains(&row) {
+      let keep_matches = self.matches.clone();
+      let keep_scope = self.scope;
+      self.load_window(row.saturating_sub(MAX_LINES_PER_REQUEST / 4), window, cx);
+      self.matches = keep_matches;
+      self.scope = keep_scope;
+    }
+    self.status = format!("第 {target} 行").into();
+    cx.notify();
   }
 
   /// Row index of the longest line on screen.

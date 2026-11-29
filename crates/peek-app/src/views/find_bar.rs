@@ -1,0 +1,261 @@
+//! The strip above the grid: find, replace and go-to-line.
+//!
+//! These three were modal dialogs. They are the same act — name something, jump
+//! to it — performed constantly while reading a log, and a modal is the one
+//! shape that gets in the way: it covers the lines being searched, traps focus
+//! so the grid cannot be scrolled or clicked, and makes every attempt a fresh
+//! open-type-close cycle. Here they cost one row of height and change nothing
+//! else about the grid.
+//!
+//! The bar is not a card and has no shadow: it is a 40px band of the same
+//! raised surface as the tab strip, separated by the usual hairline. The only
+//! colour in it is the amber of an engaged toggle and of the hit count when the
+//! count is the thing to look at.
+
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::label::Label;
+use gpui_kit::component::{
+  h_flex, v_flex, ActiveTheme as _, Disableable as _, IconName, Sizable as _,
+};
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::app::{Panel, PeekApp};
+use crate::theme;
+
+/// One row of the strip. Two rows when replace is open.
+const BAR_HEIGHT: f32 = 40.0;
+/// Where the query field stops growing: a log line is long, the pattern is not.
+const FIELD_WIDTH: f32 = 300.0;
+
+impl PeekApp {
+  /// The strip, or an empty element when no strip panel is open.
+  pub fn find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    if !self.panel.is_strip() {
+      return div().into_any_element();
+    }
+
+    let hairline = theme::hairline(cx);
+    let surface = cx.theme().tab_bar;
+
+    let mut bar = v_flex()
+      .id("find-bar")
+      .test_support()
+      .w_full()
+      .bg(surface)
+      .border_b_1()
+      .border_color(hairline)
+      // The caret sits in the strip's input, and the input's own Escape binding
+      // (its "Input" context) outranks anything scoped to this container — so
+      // the close has to happen here, before the key reaches the field.
+      .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+        if event.keystroke.key == "escape" {
+          cx.stop_propagation();
+          this.close_panel(window, cx);
+        }
+      }))
+      .child(self.find_row(window, cx));
+
+    if self.panel == Panel::Replace {
+      bar = bar.child(self.replace_row(window, cx));
+    }
+
+    bar.into_any_element()
+  }
+
+  fn find_row(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let mono = cx.theme().mono_font_family.clone();
+
+    match self.panel {
+      Panel::Goto => h_flex()
+        .h(px(BAR_HEIGHT))
+        .px_3()
+        .gap_2()
+        .items_center()
+        .child(div().w(px(160.)).child(Input::new(&self.goto_line).small().w_full()))
+        .child(
+          Label::new("输入行号后回车，Esc 收起")
+            .text_xs()
+            .text_color(muted),
+        )
+        .child(div().flex_1())
+        .child(
+          Button::new("goto-go")
+            .small()
+            .primary()
+            .label("跳转")
+            .on_click(cx.listener(|this, _, window, cx| this.goto_from_bar(window, cx))),
+        )
+        .child(self.close_button(cx))
+        .into_any_element(),
+
+      _ => {
+        let total = self.total_matches;
+        let current = self.current_match;
+        let count: SharedString = if total == 0 {
+          if self.query.read(cx).value().is_empty() {
+            SharedString::default()
+          } else {
+            "无匹配".into()
+          }
+        } else {
+          format!("{} / {total}", (current + 1).min(total)).into()
+        };
+        let count_color = if total == 0 { cx.theme().danger } else { muted };
+
+        h_flex()
+          .h(px(BAR_HEIGHT))
+          .px_3()
+          .gap_2()
+          .items_center()
+          .child(
+        // The id exists for tests: clicking here must hand the caret back to
+        // the field, whatever the click did elsewhere in between.
+        div()
+          .id("query-field")
+          .test_support()
+          .w(px(FIELD_WIDTH))
+          .child(Input::new(&self.query).small().w_full()),
+      )
+          .child(
+            Label::new(count)
+              .text_xs()
+              .font_family(mono.clone())
+              .text_color(count_color),
+          )
+          .child(
+            Button::new("find-prev")
+              .ghost()
+              .xsmall()
+              .icon(IconName::ArrowUp)
+              .tooltip("上一个  Shift+Enter")
+              .disabled(total == 0)
+              .on_click(cx.listener(|this, _, window, cx| this.step_match(-1, window, cx))),
+          )
+          .child(
+            Button::new("find-next")
+              .ghost()
+              .xsmall()
+              .icon(IconName::ArrowDown)
+              .tooltip("下一个  Enter")
+              .disabled(total == 0)
+              .on_click(cx.listener(|this, _, window, cx| this.step_match(1, window, cx))),
+          )
+          .child(self.toggle("peek-case", "Aa", "区分大小写", self.case_sensitive, cx))
+          .child(self.toggle("peek-regex", ".*", "正则表达式", self.use_regex, cx))
+          .child(div().flex_1())
+          .child(
+            Button::new("find-whole-file")
+              .ghost()
+              .xsmall()
+              .label("全文件")
+              .tooltip("在整个文件里查找")
+              .disabled(!self.has_document())
+              .on_click(cx.listener(|this, _, window, cx| {
+                this.search_whole_file(window, cx)
+              })),
+          )
+          .child(self.close_button(cx))
+          .into_any_element()
+      }
+    }
+  }
+
+  fn replace_row(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+
+    h_flex()
+      .h(px(BAR_HEIGHT))
+      .px_3()
+      .gap_2()
+      .items_center()
+      .child(
+        div()
+          .w(px(FIELD_WIDTH))
+          .child(Input::new(&self.replacement).small().w_full()),
+      )
+      .child(
+        Label::new("写回磁盘，先备份 .bak；正则可用 $1 引用分组")
+          .text_xs()
+          .text_color(muted),
+      )
+      .child(div().flex_1())
+      .child(
+        Button::new("replace-all")
+          .small()
+          .danger()
+          .label("替换全部")
+          .disabled(self.total_matches == 0)
+          .on_click(cx.listener(|this, _, window, cx| this.replace_matches(window, cx))),
+      )
+      .into_any_element()
+  }
+
+  /// A square toggle for a search flag: engaged is amber on wash, idle is
+  /// muted text with no fill, so the row stays quiet when neither is on.
+  fn toggle(
+    &self,
+    id: &'static str,
+    glyph: &'static str,
+    _tooltip: &'static str,
+    active: bool,
+    cx: &mut Context<Self>,
+  ) -> AnyElement {
+    let wash = theme::match_wash(cx);
+    let accent = cx.theme().warning;
+    let muted = cx.theme().muted_foreground;
+    let mono = cx.theme().mono_font_family.clone();
+    let hover = cx.theme().list_hover;
+
+    div()
+      .id(id)
+      .test_support()
+      .h(px(20.))
+      .w(px(24.))
+      .flex()
+      .items_center()
+      .justify_center()
+      .rounded(px(4.))
+      .cursor_pointer()
+      .text_size(px(11.))
+      .font_family(mono)
+      .when(active, |this| this.bg(wash).text_color(accent))
+      .when(!active, |this| this.text_color(muted))
+      .hover(move |this| this.bg(hover))
+      .on_click(cx.listener(move |this, _, _, cx| this.flip_flag(id, cx)))
+      .child(glyph)
+      .into_any_element()
+  }
+
+  fn flip_flag(&mut self, id: &'static str, cx: &mut Context<Self>) {
+    match id {
+      "peek-case" => self.case_sensitive = !self.case_sensitive,
+      "peek-regex" => self.use_regex = !self.use_regex,
+      _ => return,
+    }
+    // A flag changes what counts as a hit, so the hits have to be recounted;
+    // leaving the old set on screen would show matches the pattern no longer
+    // makes.
+    self.search_visible(cx);
+  }
+
+  fn close_button(&self, cx: &mut Context<Self>) -> AnyElement {
+    Button::new("find-close")
+      .ghost()
+      .xsmall()
+      .icon(IconName::Close)
+      .tooltip("关闭  Esc")
+      .on_click(cx.listener(|this, _, window, cx| this.close_panel(window, cx)))
+      .into_any_element()
+  }
+
+  fn goto_from_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    let text = self.goto_line.read(cx).value().to_string();
+    if let Ok(line) = text.trim().parse::<usize>() {
+      self.goto_line_number(line, window, cx);
+    }
+  }
+}

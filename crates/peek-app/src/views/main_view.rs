@@ -57,18 +57,17 @@ impl PeekApp {
 
     let background = cx.theme().background;
     let foreground = cx.theme().foreground;
+    let strip = self.panel.is_strip().then(|| self.find_bar(window, cx));
 
     v_flex()
       .size_full()
       .bg(background)
       .text_color(foreground)
       .track_focus(&self.focus_handle)
-      .on_mouse_down(
-        MouseButton::Left,
-        cx.listener(|this, _, window, cx| {
-          this.focus_handle.focus(window, cx);
-        }),
-      )
+      // NOTE: no click-to-refocus here. A root mouse-down fires for clicks on
+      // the find strip too, and it would steal the caret right back out of the
+      // input the user just clicked. The hand-back lives on the grid, the one
+      // surface where "I am done typing" is what a click means.
       // Capture, don't bubble: an `InputState` swallows Ctrl+F/Ctrl+H/Ctrl+G
       // during the bubble phase, so a bubbling handler would be dead whenever
       // the caret sits in a field — which, in this app, is most of the time.
@@ -98,12 +97,9 @@ impl PeekApp {
       }))
       .child(self.toolbar(window, cx))
       .child(self.tab_strip(window, cx))
+      .when_some(strip, |this, bar| this.child(bar))
       .child(self.body(window, cx))
       .child(self.status_bar(window, cx))
-      // The dialog layer is dismissed by Esc without telling this view, so the
-      // remembered panel is cleared here, at the point where the window can be
-      // asked whether a dialog is still up.
-      .when(self.panel != Panel::None, |this| this)
       .into_any_element()
   }
 
@@ -270,6 +266,13 @@ impl PeekApp {
       .flex_1()
       .min_h_0()
       .relative()
+      .track_focus(&self.focus_handle)
+      .on_mouse_down(
+        MouseButton::Left,
+        cx.listener(|this, _, window, cx| {
+          this.focus_handle.focus(window, cx);
+        }),
+      )
       .child(grid)
       // Always, not on-scroll: an auto-hiding bar is invisible at rest, which
       // reads exactly like "this view has no scrollbars" to someone who has not
@@ -468,8 +471,10 @@ impl PeekApp {
               .gap_3()
               .items_center()
               .hover(|this| this.bg(cx.theme().list_hover))
+              // The strip stays open while the reader browses hits: jumping is
+              // `reveal`, not a one-shot `goto`, which would close the bar.
               .on_click(cx.listener(move |this, _, window, cx| {
-                this.goto_line_number(line, window, cx)
+                this.reveal_line(line, window, cx)
               }))
               .child(
                 div()

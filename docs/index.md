@@ -63,7 +63,8 @@ crates/peek-app/            GPUI 应用(包名 peek,edition 2024)
   src/session.rs              FileSession/SessionStore、行边界、流式替换、格式化
   src/text_ops.rs             原 8 个 tauri command 的纯函数版 + resolve_path
   src/views/main_view.rs      工具栏、标签条、行网格、结果条、状态栏
-  src/views/find_panel.rs     find / replace / goto / encoding 四个对话框
+  src/views/find_bar.rs       查找/替换/跳转共用的一条内联条（非模态）
+  src/views/find_panel.rs     只剩编码选择的对话框
   src/views/tests.rs          视图级测试(真实窗口、真实键位)
   src/theme.rs                唯一色板 + 派生 token + 主题切换
   src/platform/mod.rs         boot:关闭→托盘、托盘、焦点、启动文件参数
@@ -141,6 +142,11 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 - **勾选框的文字是控件的一部分.** `flag()` 把 `on_click` 挂在包住 `Label` 的 `div` 上、按 `!checked` 取反,点击文字与点击方框同一语义;`div` 同时带 id 和 `.test_support()`(后者是组件自身也在用的注册方式,否则测试点不到它).不要在父容器上挂点击——点方框时会冒泡上去,一次点击变成两次取反.
 - 面板数据用 `PanelContext` **按值传递**.持有 `&mut PeekApp` 时**不要** `entity.read(cx)` 同一个 app,会触发 GPUI 的 double-borrow panic.
 - 快捷键链路:`main.rs` 的 `KeyBinding` → `lib.rs` 的 `actions!` → `main_view` 根节点 `on_action`.根节点的 `on_action` 是 **capture** 语义,否则 `InputState` 会在冒泡阶段吞掉 `Ctrl+F/H/G`.
+- **查找/替换/跳转住在网格上方的条里，不是弹窗**（`Panel::{Find,Replace,Goto}` 走 `Panel::is_strip()`，只有编码还是对话框）。原因：模态盖住的正是被搜索的行，且焦点陷阱让网格不可用。条内交互：
+  - 输入即搜（`Change` 订阅 → `search_visible`，只扫已加载窗口）
+  - `Enter` / `Shift+Enter` = `step_match` 下一个/上一个，循环；结果行点击用 `reveal_line`（不关条），只有「跳转」按钮式的 `goto_line_number` 才关
+  - `Esc` 必须在条的容器上用 `on_key_down` 先行拦截（`cx.stop_propagation()` + `close_panel`）——输入框自己的 `escape` 绑定（`Input` context）比作用域绑定优先级高，`KeyBinding::new(.., Some("PeekFind"))` 抢不过它，别再走那条路
+  - 收起条时 `close_panel` 把焦点还给 `self.focus_handle`，否则下一次 `Ctrl+F` 落空
 - ⚠️ **Action 名不等于行为**:`CloseTab` 实际执行的是 `close_panel`(`Ctrl+W`、`Ctrl+F4`、`Esc` 都只关面板).**关标签页只有标签上的 × 按钮**(`close_tab`).README 的「关闭 Ctrl+W」是历史文案.
 - ⚠️ **在辅助函数里构造的、会进 a11y 树的元素(带 role 的 `Label`、`Button`、`Checkbox`)必须给显式 id.** GPUI 对没写 id 的元素用**源码位置**当 `ElementId`;同一个辅助函数被调用两次,两个元素就共用一个 id(§9 坑 6,会直接崩进程).`Checkbox::new("peek-case")`、`Label::new(..).id("peek-case-label")` 这种写法是必需的,不是冗余.
 - 同理:**同一帧不要重复 `open_panel` 同一个面板**.两个同名对话框里的元素 id 会撞在一起,后果同上.

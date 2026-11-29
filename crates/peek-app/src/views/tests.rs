@@ -265,82 +265,88 @@ fn opening_the_same_path_twice_activates_instead_of_duplicating(cx: &mut TestApp
 /// *opposite* on click. Painting the two flags from the values captured when
 /// the dialog opened left the box unticked forever and made every click report
 /// `true` again — the flag looked dead however often it was pressed.
+/// A `Checkbox` is a controlled element: it paints `checked` and reports the
+/// *opposite* on click — the dialog version painted from a captured `false` and
+/// looked dead. In the strip the flags live as toggles that recount on every
+/// flip, because a flag changes what counts as a hit.
 #[gpui_kit::test]
-fn the_find_flags_toggle_from_live_state(cx: &mut TestAppContext) {
+fn the_strip_flags_toggle_and_recount(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("flags.txt");
+  std::fs::write(&path, "Needle\nneedle\nneedle\n").unwrap();
+
   let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
   app.update_in(&mut cx, |app, window, cx| {
     app.open_panel(Panel::Find, window, cx)
   });
-  // One frame so the dialog's elements exist and are hit-testable.
-  cx.update(|window, cx| {
-    let _ = window.draw(cx);
+
+  // Typing searches as you go: real keystrokes emit `Change`, which the
+  // subscription turns into a window scan. (`set_value` is programmatic and
+  // emits no events, so the scan is run by hand here.)
+  app.update_in(&mut cx, |app, window, cx| {
+    app.query.update(cx, |state, cx| state.set_value("needle", window, cx));
+    app.search_visible(cx);
   });
-  assert!(!app.update(&mut cx, |app, _| app.case_sensitive));
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.total_matches, 3, "the window scan ran without a button");
+  });
 
-  cx.update(|window, cx| window.click("peek-case", cx));
-  assert!(
-    app.update(&mut cx, |app, _| app.case_sensitive),
-    "one click turns case sensitivity on"
-  );
-
-  // The dialog has to paint from the new state; a stale tick makes the next
-  // click report `true` yet again.
   cx.update(|window, cx| {
     let _ = window.draw(cx);
   });
   cx.update(|window, cx| window.click("peek-case", cx));
-  assert!(
-    !app.update(&mut cx, |app, _| app.case_sensitive),
-    "a second click turns it off again"
-  );
+  app.update(&mut cx, |app, _| {
+    assert!(app.case_sensitive, "the toggle flips the flag");
+    assert_eq!(app.total_matches, 2, "and the hits are recounted: 2 of 3 lines are lowercase");
+  });
 
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  cx.update(|window, cx| window.click("peek-case", cx));
+  app.update(&mut cx, |app, _| {
+    assert!(!app.case_sensitive, "a second click clears it");
+    assert_eq!(app.total_matches, 3, "and the hits come back");
+  });
+
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
   cx.update(|window, cx| window.click("peek-regex", cx));
   app.update(&mut cx, |app, _| {
-    assert!(app.use_regex, "the regex flag toggles too");
+    assert!(app.use_regex, "the pattern toggle is independent");
     assert!(!app.case_sensitive, "and does not drag the other flag with it");
   });
-
-  // The text is part of the control: clicking the words toggles the box, the
-  // same way clicking the box does.
-  cx.update(|window, cx| window.click("peek-case-label", cx));
-  assert!(
-    app.update(&mut cx, |app, _| app.case_sensitive),
-    "the label ticks the box"
-  );
-  cx.update(|window, cx| window.click("peek-case-label", cx));
-  assert!(
-    !app.update(&mut cx, |app, _| app.case_sensitive),
-    "and a second click on the label clears it"
-  );
   teardown(&mut cx);
 }
 
 #[gpui_kit::test]
-fn toolbar_buttons_open_their_dialogs(cx: &mut TestAppContext) {
+fn toolbar_buttons_open_the_strip(cx: &mut TestAppContext) {
   let (app, mut cx) = boot(cx);
   // Open a file first: the find/replace/goto buttons are disabled without one.
   let dir = temp_dir();
   let path = dir.path().join("buttons.txt");
   sample(&path, 20);
   open(&app, &mut cx, &path);
-  cx.update(|window, cx| window.refresh());
-  cx.dispatcher.run_until_parked();
-
-  // A real click on the button, through the same hit-testing a user's mouse
-  // goes through. This is the path that decides whether the toolbar works.
-  // `click` lives on `Window` and needs a frame with registered ids first.
   cx.update(|window, cx| {
     let _ = window.draw(cx);
   });
-  cx.update(|window, cx| window.refresh());
+
   cx.update(|window, cx| window.click("goto", cx));
-  cx.dispatcher.run_until_parked();
   app.update(&mut cx, |app, _| {
-    assert_eq!(app.panel, Panel::Goto, "the goto button opens the goto panel")
+    assert_eq!(app.panel, Panel::Goto, "the goto button opens go-to-line")
+  });
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
   });
   assert!(
-    cx.update(|window, cx| window.has_active_dialog(cx)),
-    "clicking goto must raise a dialog"
+    cx.update(|window, _| window.try_find("goto-go")).is_some(),
+    "the strip is part of this view, not a dialog"
+  );
+  assert!(
+    !cx.update(|window, cx| window.has_active_dialog(cx)),
+    "a search field must not be modal"
   );
   teardown(&mut cx);
 }
@@ -354,17 +360,16 @@ fn requested_panel_opens_on_the_next_render(cx: &mut TestAppContext) {
   cx.update(|window, cx| {
     let _ = window.draw(cx);
   });
-  cx.update(|window, _cx| window.refresh());
   app.update(&mut cx, |app, _| assert_eq!(app.panel, Panel::Goto));
   assert!(
-    cx.update(|window, cx| window.has_active_dialog(cx)),
-    "the requested panel is opened by the render that follows"
+    cx.update(|window, _| window.try_find("goto-go")).is_some(),
+    "the render that follows the request draws the strip"
   );
   teardown(&mut cx);
 }
 
 #[gpui_kit::test]
-fn find_action_opens_the_dialog_and_escape_closes_it(cx: &mut TestAppContext) {
+fn find_action_opens_the_strip_and_escape_closes_it(cx: &mut TestAppContext) {
   let dir = temp_dir();
   let path = dir.path().join("search.txt");
   sample(&path, 30);
@@ -379,19 +384,29 @@ fn find_action_opens_the_dialog_and_escape_closes_it(cx: &mut TestAppContext) {
   });
 
   cx.dispatch_action(crate::Find);
-  cx.dispatcher.run_until_parked();
-
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
   app.update(&mut cx, |app, _| assert_eq!(app.panel, Panel::Find));
   assert!(
-    cx.update(|window, cx| window.has_active_dialog(cx)),
-    "Ctrl+F must raise a dialog"
+    cx.update(|window, _| window.try_find("peek-case")).is_some(),
+    "Ctrl+F draws the find strip"
+  );
+  assert!(
+    !cx.update(|window, cx| window.has_active_dialog(cx)),
+    "and raises no dialog"
   );
 
   cx.simulate_keystrokes("escape");
-  cx.dispatcher.run_until_parked();
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.panel, Panel::None, "Escape puts the strip away")
+  });
   assert!(
-    !cx.update(|window, cx| window.has_active_dialog(cx)),
-    "Escape must dismiss the dialog"
+    cx.update(|window, _| window.try_find("peek-case")).is_none(),
+    "and takes its controls with it"
   );
   teardown(&mut cx);
 }
@@ -406,27 +421,19 @@ fn pressing_find_twice_closes_the_panel(cx: &mut TestAppContext) {
   });
 
   cx.dispatch_action(crate::Find);
-  assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+  app.update(&mut cx, |app, _| assert_eq!(app.panel, Panel::Find));
 
-  // The dialog took focus when it opened, so refocus the view before the
-  // second keystroke — that is what a user's Ctrl+F does in practice.
-  cx.update(|window, cx| {
-    let handle = app.read(cx).focus_handle.clone();
-    handle.focus(window, cx);
-  });
+  // The strip's input took focus when it opened; a user's second Ctrl+F comes
+  // from the caret sitting in that field, so the action has to work from there.
   cx.dispatch_action(crate::Find);
   cx.dispatcher.run_until_parked();
   app.update(&mut cx, |app, _| {
     assert_eq!(
       app.panel,
       Panel::None,
-      "the second Ctrl+F closes the panel it opened"
+      "the second Ctrl+F closes the strip it opened"
     )
   });
-  assert!(
-    !cx.update(|window, cx| window.has_active_dialog(cx)),
-    "closing the panel removes the dialog layer"
-  );
   teardown(&mut cx);
 }
 
@@ -950,9 +957,17 @@ fn every_button_style_has_a_visible_colour(cx: &mut TestAppContext) {
 /// scope pair has nothing to change in that dialog. The two flags it keeps do
 /// apply: case sensitivity and, since the streaming replace gained a regex
 /// path, patterns.
+/// Replace is a second row of the strip, and only when asked for: `Ctrl+F`
+/// opens find alone, `Ctrl+H` grows the row. The scope pair never appears —
+/// a replace always rewrites the whole file, so "当前窗口 / 整个文件" would be
+/// a choice that changes nothing.
 #[gpui_kit::test]
-fn the_replace_dialog_offers_only_the_replace_action(cx: &mut TestAppContext) {
+fn the_strip_grows_a_replace_row_only_when_asked(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("scope.txt");
+  sample(&path, 40);
   let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
 
   app.update_in(&mut cx, |app, window, cx| {
     app.open_panel(Panel::Find, window, cx)
@@ -960,10 +975,14 @@ fn the_replace_dialog_offers_only_the_replace_action(cx: &mut TestAppContext) {
   cx.update(|window, cx| {
     let _ = window.draw(cx);
   });
-  let find_right = cx.update(|window, _| {
-    let bounds = window.find("find-file").bounds();
-    bounds.origin.x + bounds.size.width
-  });
+  assert!(
+    cx.update(|window, _| window.try_find("replace-all")).is_none(),
+    "find alone carries no replace action"
+  );
+  assert!(
+    cx.update(|window, _| window.try_find("peek-case")).is_some(),
+    "the flags live in the find row"
+  );
 
   app.update_in(&mut cx, |app, window, cx| {
     app.toggle_panel(Panel::Replace, window, cx)
@@ -971,24 +990,13 @@ fn the_replace_dialog_offers_only_the_replace_action(cx: &mut TestAppContext) {
   cx.update(|window, cx| {
     let _ = window.draw(cx);
   });
-
-  let (replace_right, scope_present, regex_present, case_present) =
-    cx.update(|window, _| {
-      let replace = window.find("replace-all").bounds();
-      (
-        replace.origin.x + replace.size.width,
-        window.try_find("find-visible").is_some() || window.try_find("find-file").is_some(),
-        window.try_find("peek-regex").is_some(),
-        window.try_find("peek-case").is_some(),
-      )
-    });
-
-  assert!(!scope_present, "a replace has no scope to choose");
-  assert!(regex_present, "patterns apply to replace");
-  assert!(case_present, "case sensitivity does apply to replace");
-  assert_eq!(
-    replace_right, find_right,
-    "the single action sits where the find dialog's last button sits"
+  assert!(
+    cx.update(|window, _| window.try_find("replace-all")).is_some(),
+    "Ctrl+H grows the replace row"
+  );
+  assert!(
+    cx.update(|window, _| window.try_find("find-visible")).is_none(),
+    "and no scope pair: replace always rewrites the whole file"
   );
   teardown(&mut cx);
 }
@@ -1067,3 +1075,66 @@ fn the_divider_only_exists_with_results(cx: &mut TestAppContext) {
   );
   teardown(&mut cx);
 }
+
+/// The complaint this test pins: type a query, click somewhere else, then click
+/// back into the field — the caret has to come back. The old root handler
+/// refocused the view on every left click, including the one that landed in the
+/// strip's input, so the field could never be clicked back into.
+#[gpui_kit::test]
+fn clicking_back_into_the_field_restores_the_caret(cx: &mut TestAppContext) {
+  use gpui_kit::{App, Focusable as _, Window};
+
+  let dir = temp_dir();
+  let path = dir.path().join("carets.txt");
+  sample(&path, 30);
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+
+  app.update_in(&mut cx, |app, window, cx| {
+    app.open_panel(Panel::Find, window, cx)
+  });
+  app.update_in(&mut cx, |app, window, cx| {
+    app.query.update(cx, |state, cx| state.set_value("err", window, cx));
+    app.search_visible(cx);
+  });
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  let query_focused = |app: &Entity<PeekApp>, window: &mut Window, cx: &mut App| {
+    window
+      .focused(cx)
+      .map(|h| h == app.read(cx).query.read(cx).focus_handle(cx))
+      .unwrap_or(false)
+  };
+  assert!(
+    cx.update(|window, cx| query_focused(&app, window, cx)),
+    "opening the strip puts the caret in the field"
+  );
+
+  // Click the strip's background: the field blurs (a click outside is a click
+  // outside), and focus falls back to the grid.
+  let bar = cx.update(|window, _| window.find("find-bar").bounds());
+  let at = gpui_kit::point(bar.origin.x + px(500.), bar.origin.y + px(20.));
+  cx.update(|window, cx| window.drag(at, at, cx));
+  assert!(
+    !cx.update(|window, cx| query_focused(&app, window, cx)),
+    "a background click blurs the field"
+  );
+
+  // Click back into the field: the caret returns, and typing works again.
+  cx.update(|window, cx| {
+    window.click_at("query-field", gpui_kit::point(px(60.), px(12.)), cx);
+  });
+  assert!(
+    cx.update(|window, cx| query_focused(&app, window, cx)),
+    "clicking the field brings the caret back"
+  );
+  cx.update(|window, cx| window.input("o", cx));
+  app.update(&mut cx, |app, cx| {
+    let value = app.query.read(cx).value().to_string();
+    assert_eq!(value, "erro", "and the next keystroke lands in the field");
+  });
+  teardown(&mut cx);
+}
+
