@@ -15,7 +15,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::{h_flex, v_flex};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::resizable::{resizable_panel, v_resizable};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode, ScrollableElement as _};
 use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::*;
 
@@ -28,8 +29,15 @@ use crate::theme;
 pub const ROW_HEIGHT: f32 = 24.0;
 /// Gutter width: seven digits at 12px mono, right aligned, with room to breathe.
 pub const GUTTER_WIDTH: f32 = 64.0;
-/// Rows in the results strip before it scrolls.
+/// Rows in the results strip before it scrolls. The strip starts this tall and
+/// the divider above it lets the reader drag it taller.
 const RESULT_ROWS: usize = 5;
+/// The strip's header row: the hit count and the clear button.
+const RESULTS_HEADER: f32 = 24.0;
+/// How tall the strip is when it first appears.
+fn results_default_height() -> Pixels {
+  px(RESULTS_HEADER + RESULT_ROWS as f32 * ROW_HEIGHT)
+}
 
 impl PeekApp {
   pub fn main_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -90,10 +98,7 @@ impl PeekApp {
       }))
       .child(self.toolbar(window, cx))
       .child(self.tab_strip(window, cx))
-      .child(v_flex().flex_1().min_h_0().child(self.line_grid(window, cx)))
-      .when(!self.matches.is_empty(), |this| {
-        this.child(self.results_strip(window, cx))
-      })
+      .child(self.body(window, cx))
       .child(self.status_bar(window, cx))
       // The dialog layer is dismissed by Esc without telling this view, so the
       // remembered panel is cleared here, at the point where the window can be
@@ -118,16 +123,15 @@ impl PeekApp {
         Button::new("open")
           .ghost()
           .small()
-          .icon(IconName::FolderOpen)
+          .label("打开")
           .tooltip("打开文件  Ctrl+O")
           .on_click(cx.listener(|this, _, window, cx| this.pick_file(window, cx))),
       )
-      .child(div().w(px(8.)))
       .child(
         Button::new("find")
           .ghost()
           .small()
-          .icon(IconName::Search)
+          .label("查找")
           .tooltip("查找  Ctrl+F")
           .disabled(!has_doc)
           .on_click(cx.listener(|this, _, window, cx| {
@@ -138,7 +142,7 @@ impl PeekApp {
         Button::new("replace")
           .ghost()
           .small()
-          .icon(IconName::Replace)
+          .label("替换")
           .tooltip("替换  Ctrl+H")
           .disabled(!has_doc)
           .on_click(cx.listener(|this, _, window, cx| {
@@ -149,7 +153,7 @@ impl PeekApp {
         Button::new("goto")
           .ghost()
           .small()
-          .icon(IconName::ArrowRight)
+          .label("跳转")
           .tooltip("转到行  Ctrl+G")
           .disabled(!has_doc)
           .on_click(cx.listener(|this, _, window, cx| {
@@ -229,6 +233,49 @@ impl PeekApp {
             })),
         )
       })
+      .into_any_element()
+  }
+
+  /// The line grid over the results strip, split by a divider the reader can
+  /// drag: five rows of hits is a peek, not a list, and the only other way to
+  /// see more was to click each hit and scroll the file.
+  fn body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    let grid = self.grid_area(window, cx);
+    let results = (!self.matches.is_empty()).then(|| self.results_strip(window, cx));
+
+    let mut split = v_resizable("peek-split").child(resizable_panel().child(grid));
+    if let Some(results) = results {
+      split = split.child(
+        resizable_panel()
+          .size(results_default_height())
+          .size_range(px(RESULTS_HEADER + ROW_HEIGHT)..px(RESULTS_HEADER + 20. * ROW_HEIGHT))
+          .child(results),
+      );
+    }
+
+    div().flex_1().min_h_0().child(split).into_any_element()
+  }
+
+  /// The line grid plus the two scrollbars that belong to it.
+  ///
+  /// `uniform_list` paints no scrollbars of its own: a wheel was the only way to
+  /// move, and a line wider than the window could not be read at all. Both bars
+  /// share the list's handle, which is where both axes' offsets and limits live.
+  fn grid_area(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    let grid = self.line_grid(window, cx);
+    let handle = self.scroll.0.borrow().base_handle.clone();
+
+    v_flex()
+      .w_full()
+      .flex_1()
+      .min_h_0()
+      .relative()
+      .child(grid)
+      // Always, not on-scroll: an auto-hiding bar is invisible at rest, which
+      // reads exactly like "this view has no scrollbars" to someone who has not
+      // scrolled yet — the complaint that produced this.
+      .child(Scrollbar::vertical(&handle).viewport_from_layout().mode(ScrollbarMode::Always))
+      .child(Scrollbar::horizontal(&handle).viewport_from_layout().mode(ScrollbarMode::Always))
       .into_any_element()
   }
 
@@ -335,6 +382,11 @@ impl PeekApp {
       }),
     )
     .track_scroll(&self.scroll)
+    // No wrapping: a long line runs past the viewport and the grid scrolls
+    // sideways instead. The list decides how far by measuring one row, so it is
+    // handed the widest line on screen rather than always row 0.
+    .with_width_from_item(self.longest_line_row())
+    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
     .size_full()
     .into_any_element()
   }
@@ -374,11 +426,14 @@ impl PeekApp {
     let hairline = theme::hairline(cx);
 
     v_flex()
+      .id("results-strip")
+      .w_full()
+      .h_full()
       .border_t_1()
       .border_color(hairline)
       .child(
         h_flex()
-          .h(px(24.))
+          .h(px(RESULTS_HEADER))
           .px_3()
           .gap_2()
           .items_center()
@@ -399,7 +454,8 @@ impl PeekApp {
       )
       .child(
         div()
-          .max_h(px(RESULT_ROWS as f32 * ROW_HEIGHT))
+          .flex_1()
+          .min_h_0()
           .overflow_y_scrollbar()
           .children(matches.into_iter().take(200).enumerate().map(|(ix, hit)| {
             let line = hit.line_number;
@@ -464,14 +520,14 @@ impl PeekApp {
       .border_t_1()
       .border_color(theme::hairline(cx))
       .child(
-        Label::new(if busy { "读取中…".into() } else { status })
+        Label::new(if busy { "查找中".into() } else { status })
           .text_xs()
           .text_color(muted),
       )
       .child(div().flex_1())
       .when(loaded > 0, |this| {
         this.child(
-          Label::new(format!("{}–{}", window_start + 1, window_start + loaded))
+          Label::new(format!("{}-{}", window_start + 1, window_start + loaded))
             .text_xs()
             .font_family(mono.clone())
             .text_color(muted),

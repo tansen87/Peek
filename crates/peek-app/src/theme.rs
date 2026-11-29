@@ -144,13 +144,60 @@ fn dark() -> ThemeColor {
   colors.caret = accent;
 
   colors.danger = rgb(0xC9_5A_4A).into();
+  colors.danger_hover = rgb(0xD9_6E_5E).into();
+  colors.danger_active = rgb(0xB4_4A_3C).into();
   colors.danger_foreground = rgb(0xFD_FC_FA).into();
   colors.success = rgb(0x6E_9E_5C).into();
+  colors.success_hover = rgb(0x7F_AE_6C).into();
+  colors.success_active = rgb(0x5E_8A_4E).into();
   colors.success_foreground = rgb(INK_950).into();
   colors.warning = accent;
+  colors.warning_hover = rgb(0xF2_AA_52).into();
+  colors.warning_active = rgb(0xCF_85_2B).into();
   colors.warning_foreground = rgb(INK_950).into();
   colors.info = rgb(0x5C_87_9E).into();
+  colors.info_hover = rgb(0x6D_97_AE).into();
+  colors.info_active = rgb(0x4E_75_89).into();
   colors.info_foreground = text;
+
+  // A button style reads its own tokens, not the semantic colour it is named
+  // after: `Button::danger` paints `button_danger` and falls back to nothing,
+  // so a token left at its transparent default draws an invisible button that
+  // still takes space in the row. Every variant we can reach gets its group.
+  colors.button = raised;
+  colors.button_hover = hover;
+  colors.button_active = active;
+  colors.button_foreground = text;
+
+  colors.button_primary = accent;
+  colors.button_primary_hover = rgb(0xF2_AA_52).into();
+  colors.button_primary_active = rgb(0xCF_85_2B).into();
+  colors.button_primary_foreground = rgb(INK_950).into();
+
+  colors.button_secondary = active;
+  colors.button_secondary_hover = hover;
+  colors.button_secondary_active = hover;
+  colors.button_secondary_foreground = text;
+
+  colors.button_danger = colors.danger;
+  colors.button_danger_hover = colors.danger_hover;
+  colors.button_danger_active = colors.danger_active;
+  colors.button_danger_foreground = colors.danger_foreground;
+
+  colors.button_warning = colors.warning;
+  colors.button_warning_hover = colors.warning_hover;
+  colors.button_warning_active = colors.warning_active;
+  colors.button_warning_foreground = colors.warning_foreground;
+
+  colors.button_success = colors.success;
+  colors.button_success_hover = colors.success_hover;
+  colors.button_success_active = colors.success_active;
+  colors.button_success_foreground = colors.success_foreground;
+
+  colors.button_info = colors.info;
+  colors.button_info_hover = colors.info_hover;
+  colors.button_info_active = colors.info_active;
+  colors.button_info_foreground = colors.info_foreground;
 
   colors
 }
@@ -227,13 +274,58 @@ fn light() -> ThemeColor {
   colors.caret = accent;
 
   colors.danger = rgb(0xA8_3D_2E).into();
+  colors.danger_hover = rgb(0xB8_4C_3C).into();
+  colors.danger_active = rgb(0x8F_30_23).into();
   colors.danger_foreground = base;
   colors.success = rgb(0x4A_77_3C).into();
+  colors.success_hover = rgb(0x58_8A_48).into();
+  colors.success_active = rgb(0x3D_63_31).into();
   colors.success_foreground = base;
   colors.warning = accent;
+  colors.warning_hover = rgb(0x99_4F_00).into();
+  colors.warning_active = rgb(0x85_45_00).into();
   colors.warning_foreground = base;
   colors.info = rgb(0x3F_66_7C).into();
+  colors.info_hover = rgb(0x4C_7A_91).into();
+  colors.info_active = rgb(0x33_53_63).into();
   colors.info_foreground = base;
+
+  // See `dark()`: a button style paints its own token group, so anything left
+  // at the transparent default is a button-shaped hole in the layout.
+  colors.button = raised;
+  colors.button_hover = hover;
+  colors.button_active = active;
+  colors.button_foreground = text;
+
+  colors.button_primary = accent;
+  colors.button_primary_hover = rgb(0x99_4F_00).into();
+  colors.button_primary_active = rgb(0x85_45_00).into();
+  colors.button_primary_foreground = base;
+
+  colors.button_secondary = active;
+  colors.button_secondary_hover = hover;
+  colors.button_secondary_active = hover;
+  colors.button_secondary_foreground = text;
+
+  colors.button_danger = colors.danger;
+  colors.button_danger_hover = colors.danger_hover;
+  colors.button_danger_active = colors.danger_active;
+  colors.button_danger_foreground = colors.danger_foreground;
+
+  colors.button_warning = colors.warning;
+  colors.button_warning_hover = colors.warning_hover;
+  colors.button_warning_active = colors.warning_active;
+  colors.button_warning_foreground = colors.warning_foreground;
+
+  colors.button_success = colors.success;
+  colors.button_success_hover = colors.success_hover;
+  colors.button_success_active = colors.success_active;
+  colors.button_success_foreground = colors.success_foreground;
+
+  colors.button_info = colors.info;
+  colors.button_info_hover = colors.info_hover;
+  colors.button_info_active = colors.info_active;
+  colors.button_info_foreground = colors.info_foreground;
 
   colors
 }

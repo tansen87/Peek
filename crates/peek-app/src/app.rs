@@ -274,6 +274,21 @@ impl PeekApp {
     self.lines.get(local).map(|s| s.as_str())
   }
 
+  /// Row index of the longest line on screen.
+  ///
+  /// `uniform_list` scrolls sideways over the width of the one row it measures,
+  /// so that row has to be the widest one — measuring row 0 would cut every
+  /// longer line off at its own width. Lines outside the loaded window cannot
+  /// be measured, and they are exactly the ones that scroll the window in.
+  pub fn longest_line_row(&self) -> Option<usize> {
+    self
+      .lines
+      .iter()
+      .enumerate()
+      .max_by_key(|(_, line)| line.chars().count())
+      .map(|(ix, _)| self.window_start + ix)
+  }
+
   /// Whether the loaded window already holds every line up to the end of the
   /// document.
   ///

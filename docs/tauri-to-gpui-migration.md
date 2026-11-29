@@ -5,20 +5,20 @@
 | 文档版本 | v1.0（2026-11-29） |
 | 迁移范围 | `src-tauri/` + `src/`（React 前端）整体替换；`crates/large-text-core/` 保持不变 |
 | 目标依赖基线 | `gpui-kit = "0.11"`（内部锁 `gpui-pre = 0.3.14`）、Rust edition 2024、`rustc ≥ 1.90`（本机 1.95.0 已通过） |
-| 当前代码量 | Rust 约 1.7k 行（含 core）、TS/TSX 约 2.5k 行，合计 4252 行 |
-| 预估工作量 | 单人 12–16 人日（假设已具备 Rust 基础，GPUI 为初次上手） |
+| 当前代码量 | Rust 约 1.7k 行（含 core）、TS/TSX 约 2.5k 行,合计 4252 行 |
+| 预估工作量 | 单人 12-16 人日（假设已具备 Rust 基础,GPUI 为初次上手） |
 
 ## 1. 结论摘要
 
-1. **`large-text-core` 零改动复用**。它不依赖任何 Tauri crate（已 grep 确认），是纯 `memmap2` + `encoding_rs` + `regex` 实现。这是本次迁移最大的确定性收益。
-2. **8 个 `#[tauri::command]` 全部退化为普通 Rust 函数**。跨进程 IPC、`serde` 序列化、`tauri::State` 注入全部消失，改为「主线程持有 `Entity<AppState>`，重活走 `background_spawn`」。
-3. **React 视图层需要重写**，但不是"从零设计"：`LargeTextView.tsx`（1082 行）里约 70% 是 DOM 布局与事件绑定的样板，GPUI 的 fluent builder 能压到 900–1100 行 Rust，且原来 5 个浮层（查找、替换、跳转、编码、文件信息）可收敛为 2 个。
-4. **有三项能力 GPUI 本体不提供，必须引入第三方 crate**：
+1. **`large-text-core` 零改动复用**.它不依赖任何 Tauri crate（已 grep 确认）,是纯 `memmap2` + `encoding_rs` + `regex` 实现.这是本次迁移最大的确定性收益.
+2. **8 个 `#[tauri::command]` 全部退化为普通 Rust 函数**.跨进程 IPC、`serde` 序列化、`tauri::State` 注入全部消失,改为「主线程持有 `Entity<AppState>`,重活走 `background_spawn`」.
+3. **React 视图层需要重写**,但不是"从零设计"：`LargeTextView.tsx`（1082 行）里约 70% 是 DOM 布局与事件绑定的样板,GPUI 的 fluent builder 能压到 900-1100 行 Rust,且原来 5 个浮层（查找、替换、跳转、编码、文件信息）可收敛为 2 个.
+4. **有三项能力 GPUI 本体不提供,必须引入第三方 crate**：
    - 系统托盘 → `tray-icon 0.27`
-   - 全局快捷键 → `global-hotkey 0.10`（当前项目虽装了插件，但前端没有任何注册调用，可视为**零成本丢弃**）
-   - **窗口隐藏**（关闭到托盘的核心）→ GPUI `Window` 没有 `hide()`，Windows 平台 `Platform::hide()` 是空实现，需用 `raw-window-handle` + `windows` crate 直接 `ShowWindow(SW_HIDE)`（探针已验证可编译）
-5. **打包链路要换**。`tauri.conf.json` 里的 `fileAssociations: ["*"]`、MSI/DMG 产物、`identifier` 都属 Tauri 生态能力，改由 `cargo-packager` + 平台安装器承接。
-6. **迁移应做成"就地重写 + 并行可回退"**：保留 `src-tauri/`、`src/` 不动，新 UI 落在独立 workspace 成员里，用独立二进制切换，待验收通过后再删除旧栈。
+   - 全局快捷键 → `global-hotkey 0.10`（当前项目虽装了插件,但前端没有任何注册调用,可视为**零成本丢弃**）
+   - **窗口隐藏**（关闭到托盘的核心）→ GPUI `Window` 没有 `hide()`,Windows 平台 `Platform::hide()` 是空实现,需用 `raw-window-handle` + `windows` crate 直接 `ShowWindow(SW_HIDE)`（探针已验证可编译）
+5. **打包链路要换**.`tauri.conf.json` 里的 `fileAssociations: ["*"]`、MSI/DMG 产物、`identifier` 都属 Tauri 生态能力,改由 `cargo-packager` + 平台安装器承接.
+6. **迁移应做成"就地重写 + 并行可回退"**：保留 `src-tauri/`、`src/` 不动,新 UI 落在独立 workspace 成员里,用独立二进制切换,待验收通过后再删除旧栈.
 
 ## 2. 现状盘点
 
@@ -30,7 +30,7 @@
 | 前端 | React + TypeScript + Vite | 18.3 / 5.9 / 8.0 |
 | 样式 | Tailwind + Radix UI + lucide-react | 3.3 / 1.x |
 | 状态 | zustand | 5.0 |
-| 后端 | Rust（crate `text-view`，lib 名 `insight`） | edition 2024, rust-version 1.91 |
+| 后端 | Rust（crate `text-view`,lib 名 `insight`） | edition 2024, rust-version 1.91 |
 | 核心 | `large-text-core` | 本地 path 依赖 |
 
 ### 2.2 目录与代码量
@@ -59,7 +59,7 @@ src/
 | 命令 | 签名（简化） | 职责 | 迁移归属 |
 |---|---|---|---|
 | `open_file` | `(params: {path, encoding?}) -> FileInfo` | 强制重建会话、全量/稀疏索引 | Session 服务 |
-| `get_file_content` | `(params: {path,start_line,end_line,encoding?}) -> Vec<String>` | 按行范围读取，UTF-16 偶数对齐，单次上限 1000 行 | Session 服务 |
+| `get_file_content` | `(params: {path,start_line,end_line,encoding?}) -> Vec<String>` | 按行范围读取,UTF-16 偶数对齐,单次上限 1000 行 | Session 服务 |
 | `search_file` | `(params) -> {total_matches, matches[], page, page_size}` | 先全量计数、再分页取匹配 | Search 服务（保留多线程） |
 | `replace_text` | `(params) -> u32` | 释放 mmap → 流式写临时文件 → 备份 → 原子改名 | Replace 服务 |
 | `close_file` | `(path) -> ()` | 从会话表移除（释放 mmap） | Session 服务 |
@@ -67,7 +67,7 @@ src/
 | `get_pending_file_path` | `() -> Option<String>` | 启动参数里的待打开文件 | 启动逻辑 |
 | `set_window_title` | `(path?) -> ()` | `"<path> - Peek"` 或 `"Peek"` | 视图内联 |
 
-> **关键观察**：`open_file` 与 `close_file` 本质是会话表增删；`replace_text` 内部先 `remove` 会话再重建。迁移后这套"路径作 key 的 `HashMap` 会话表"逻辑可以原样保留，只是 `Mutex` 从 `tauri::State` 挪进 `Entity`。
+> **关键观察**：`open_file` 与 `close_file` 本质是会话表增删；`replace_text` 内部先 `remove` 会话再重建.迁移后这套"路径作 key 的 `HashMap` 会话表"逻辑可以原样保留,只是 `Mutex` 从 `tauri::State` 挪进 `Entity`.
 
 ### 2.4 Tauri 能力使用清单（含证据）
 
@@ -79,7 +79,7 @@ src/
 | 拖放 | 是 | `LargeTextView.tsx:669-699` 监听 `tauri://drag-drop/enter/leave` | ✅ `Div::on_drop::<ExternalPaths>` |
 | CLI 参数 | 是 | `main.rs:47-63` `args[1]` → 写 state + 发事件 | ✅ `std::env::args()` + 直接调用 |
 | 窗口标题 | 是 | `text_view.rs:48` / `set_window_title` | ✅ `window.set_window_title()` |
-| 全局快捷键 | **否** | `capabilities/desktop.json` 有权限，前端零调用 | ✅ 删除；若要则 `global-hotkey` |
+| 全局快捷键 | **否** | `capabilities/desktop.json` 有权限,前端零调用 | ✅ 删除；若要则 `global-hotkey` |
 | `plugin-notification` | **否** | 前端零调用（提示走自绘 `message.ts`） | ✅ 用 `push_notification` 更好 |
 | `plugin-http` | **否** | 零调用 | ✅ 删除 |
 | `plugin-shell` | **否** | 零调用 | ✅ 删除 |
@@ -90,7 +90,7 @@ src/
 | 文件关联 `["*"]` | 是（配置） | `tauri.conf.json` `fileAssociations` | ⚠️ 需 `cargo-packager` 配置 |
 | 打包 MSI/DMG/deb/AppImage | 是 | `bundle.targets` | ⚠️ 换 `cargo-packager` |
 
-> 结论：**6 个 Tauri 插件是死代码**，迁移时不要照搬。真正要补的只有 3 项系统集成。
+> 结论：**6 个 Tauri 插件是死代码**,迁移时不要照搬.真正要补的只有 3 项系统集成.
 
 ### 2.5 现有数据流
 
@@ -102,16 +102,16 @@ tauri::State<AppState>  ──►  Mutex<HashMap<String, FileSession>>
    │                          ├─ Arc<FileReader>   (mmap)
    │                          └─ Arc<Mutex<LineIndexer>>
    ▼
-Vec<String> ──JSON──► 前端 setState ──► 500 行/页，滚动阈值触发追加
+Vec<String> ──JSON──► 前端 setState ──► 500 行/页,滚动阈值触发追加
 ```
 
 迁移后：
 
 ```
 Entity<PeekApp>  (全部 UI 状态)
-   │ 方法调用（同线程，零序列化）
+   │ 方法调用（同线程,零序列化）
    ▼
-HashMap<PathBuf, FileSession>  (同一 session 层，逻辑不变)
+HashMap<PathBuf, FileSession>  (同一 session 层,逻辑不变)
    │ background_spawn
    ▼
 std::thread 池（search_engine 已自带）→ update_in 回前台
@@ -129,14 +129,14 @@ std::thread 池（search_engine 已自带）→ update_in 回前台
 | `gpui_kit::component` | `gpui-component`（60+ 组件） | ✅ |
 | `gpui_kit::assets` | `gpui-kit-assets`（Lucide） | ✅ |
 
-**建议保留 `component` 层。** 本项目 80% UI 是标准控件。若走 `base` 自建设计系统，仅"下拉 + 可搜索列表 + 焦点管理"就要 2–3 人日，而 `gpui-component` 已提供 `Select`/`SelectState`/`SearchableVec`、`TabBar`/`Tab`、`WindowExt::open_dialog`。
+**建议保留 `component` 层.** 本项目 80% UI 是标准控件.若走 `base` 自建设计系统,仅"下拉 + 可搜索列表 + 焦点管理"就要 2-3 人日,而 `gpui-component` 已提供 `Select`/`SelectState`/`SearchableVec`、`TabBar`/`Tab`、`WindowExt::open_dialog`.
 
 ### 3.2 新 workspace 结构
 
 ```
 Cargo.toml                      workspace: [crates/large-text-core, crates/peek-app]
 crates/
-  large-text-core/              保留，基本不动
+  large-text-core/              保留,基本不动
   peek-app/
     Cargo.toml
     src/main.rs                 入口：application() / init() / 快捷键 / CLI
@@ -167,7 +167,7 @@ rust-version = "1.90"
 default-run = "peek"
 
 [dependencies]
-gpui-kit = "0.11"              # 唯一 GPUI 依赖，不要直接写 gpui
+gpui-kit = "0.11"              # 唯一 GPUI 依赖,不要直接写 gpui
 anyhow = "1"
 encoding_rs = "0.8"
 encoding_rs_io = "0.1"
@@ -190,14 +190,14 @@ opt-level = 3
 strip = true
 debug = false
 codegen-units = 1
-# panic = "abort"   ← 见 §8 风险 3，首版务必保持 unwind
+# panic = "abort"   ← 见 §8 风险 3,首版务必保持 unwind
 ```
 
-> `global-hotkey = "0.10"` 仅在确实需要全局快捷键时加入（README 未列该功能）。
+> `global-hotkey = "0.10"` 仅在确实需要全局快捷键时加入（README 未列该功能）.
 
 ### 4.2 调试构建性能（**必做**）
 
-GPUI 在纯 debug 下渲染明显卡顿（布局/字体/光栅全走未优化路径）。按官方折中方案只给重依赖开优化：
+GPUI 在纯 debug 下渲染明显卡顿（布局/字体/光栅全走未优化路径）.按官方折中方案只给重依赖开优化：
 
 ```toml
 [profile.dev]
@@ -219,9 +219,9 @@ ttf-parser = { opt-level = 3 }
 
 ### 4.3 特性开关
 
-默认 `component + assets + x11` 已够用。**不需要** `tree-sitter*`（本项目只做子串高亮，不做语法解析）、`speech`、`decimal`、`inspector`（仅调试临时开）。
+默认 `component + assets + x11` 已够用.**不需要** `tree-sitter*`（本项目只做子串高亮,不做语法解析）、`speech`、`decimal`、`inspector`（仅调试临时开）.
 
-### 4.4 实测构建成本（Windows + MSVC，本机实测）
+### 4.4 实测构建成本（Windows + MSVC,本机实测）
 
 | 指标 | 值 |
 |---|---|
@@ -231,7 +231,7 @@ ttf-parser = { opt-level = 3 }
 | `target/` 体积（debug+release 混合） | 约 7.0 GB |
 | 是否需要 CMake | **否**（本机 PATH 无 `cmake`/`cl` 仍编译成功） |
 
-> Linux 需：`libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libvulkan1`。
+> Linux 需：`libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libvulkan1`.
 
 ## 5. 逐文件迁移映射
 
@@ -260,7 +260,7 @@ ttf-parser = { opt-level = 3 }
 | `index.css` | `theme.rs`（可选） | Tailwind 变量 → `Theme::colors`；首版用内置主题 |
 | `package.json`/`vite.config.ts`/`tsconfig*`/`tailwind*`/`postcss*`/`index.html`/`global.d.ts` | 删除 | 前端构建链整体移除 |
 
-**净删除**约 1.3k 行 TSX/TS + 6 个插件依赖 + 整条 Node 构建链。
+**净删除**约 1.3k 行 TSX/TS + 6 个插件依赖 + 整条 Node 构建链.
 
 ## 6. 核心代码骨架（均已编译验证）
 
@@ -278,7 +278,7 @@ fn main() {
 
   gpui_kit::application()
     .with_assets(gpui_kit::assets::Assets)
-    .with_quit_mode(QuitMode::Explicit)   // 关窗不退出，与现有关闭到托盘一致
+    .with_quit_mode(QuitMode::Explicit)   // 关窗不退出,与现有关闭到托盘一致
     .run(|cx| {
       gpui_kit::init(cx);
       gpui_kit::component::set_locale("zh-CN");
@@ -360,7 +360,7 @@ pub struct TabState {
 }
 ```
 
-> 与 React 版的关键差异：**不要保留"两份真值"**。原版靠 `useRef` + `setState` 混合维持滚动位置，GPUI 里用 `scroll_handle` + `window_start` 单一真值即可，可消掉 `handleCodeScroll` 里 30 行双向同步与 `isSyncing` 标志。
+> 与 React 版的关键差异：**不要保留"两份真值"**.原版靠 `useRef` + `setState` 混合维持滚动位置,GPUI 里用 `scroll_handle` + `window_start` 单一真值即可,可消掉 `handleCodeScroll` 里 30 行双向同步与 `isSyncing` 标志.
 
 ### 6.4 会话层（从 `text_view_utils.rs` 平移）
 
@@ -383,11 +383,11 @@ impl SessionStore {
 }
 ```
 
-`create_session` / `create_session_for_path` / `get_encoding` / `scan_line_from_offset` / `count_lines_accurate` / `perform_streaming_replace` / `replace_in_line` **逻辑一行不改**，只把 `String` 路径换 `PathBuf`、`Result<_, String>` 换 `anyhow::Result`。
+`create_session` / `create_session_for_path` / `get_encoding` / `scan_line_from_offset` / `count_lines_accurate` / `perform_streaming_replace` / `replace_in_line` **逻辑一行不改**,只把 `String` 路径换 `PathBuf`、`Result<_, String>` 换 `anyhow::Result`.
 
 ### 6.5 行列表：`uniform_list` 替代手写虚拟滚动
 
-原实现：500 行/页，距底 2 屏时追加，向上滚动补前段。GPUI 改成分段窗口 + 滚动驱动：
+原实现：500 行/页,距底 2 屏时追加,向上滚动补前段.GPUI 改成分段窗口 + 滚动驱动：
 
 ```rust
 impl Render for PeekApp {
@@ -440,7 +440,7 @@ fn render_line(ix: usize, text: &str, q: &str, hl: Hsla, fg: Hsla) -> AnyElement
 }
 ```
 
-> **行高固定前提**：`uniform_list` 要求等高。本项目原本就是 `h-6`（24px）单行不折行，完全匹配。若将来支持软换行，改 `v_virtual_list` + `Rc<Vec<Size<Pixels>>>`。
+> **行高固定前提**：`uniform_list` 要求等高.本项目原本就是 `h-6`（24px）单行不折行,完全匹配.若将来支持软换行,改 `v_virtual_list` + `Rc<Vec<Size<Pixels>>>`.
 
 ### 6.6 标签页
 
@@ -460,11 +460,11 @@ fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
 }
 ```
 
-> `TabBar::on_click` 会**接管**子元素点击（文档明确说明）。关闭按钮需用 `cx.processor` 把 `ix` 带回 Entity，并处理"关完为空 → `cleanup_sessions()` + 标题复位"。
+> `TabBar::on_click` 会**接管**子元素点击（文档明确说明）.关闭按钮需用 `cx.processor` 把 `ix` 带回 Entity,并处理"关完为空 → `cleanup_sessions()` + 标题复位".
 
 ### 6.7 查找 / 替换：浮层 → Dialog
 
-原 `FloatingSearchPanel` 是绝对定位 `div`（`top-2 right-2 w-96`）+ 自定义焦点逻辑。`open_dialog` 自带遮罩、焦点陷阱、Esc 关闭、关闭后焦点归还。这是**代码量下降最多**的一处（213 行 TSX → 约 90 行 Rust）。
+原 `FloatingSearchPanel` 是绝对定位 `div`（`top-2 right-2 w-96`）+ 自定义焦点逻辑.`open_dialog` 自带遮罩、焦点陷阱、Esc 关闭、关闭后焦点归还.这是**代码量下降最多**的一处（213 行 TSX → 约 90 行 Rust）.
 
 ```rust
 fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -505,7 +505,7 @@ let enc = cx.new(|cx| SelectState::new(SearchableVec::new(ENCODINGS.to_vec()), N
 Select::new(&self.encoding).w(px(180.))
 ```
 
-选中后与现有 `openFile({path, encoding})` 流程一致：`sessions.remove` → `create_session_for_path(path, Some(enc))` → `window_start=0` → `reload_window`。
+选中后与现有 `openFile({path, encoding})` 流程一致：`sessions.remove` → `create_session_for_path(path, Some(enc))` → `window_start=0` → `reload_window`.
 
 ### 6.9 拖放打开
 
@@ -518,7 +518,7 @@ v_flex()
   }))
 ```
 
-> 原版还需 `drag-enter/leave` 做高亮。GPUI 侧用 `cx.has_active_drag()` 在 render 时判断，或 `Div::can_drop` 谓词，不需要三套事件。
+> 原版还需 `drag-enter/leave` 做高亮.GPUI 侧用 `cx.has_active_drag()` 在 render 时判断,或 `Div::can_drop` 谓词,不需要三套事件.
 
 ### 6.10 关闭拦截 + 隐藏到托盘（Windows 需补 Win32）
 
@@ -546,12 +546,12 @@ window.on_window_should_close(cx, |window, _cx| {
 });
 ```
 
-> **全迁移风险最高的一段**：GPUI 无公开 `Window::hide()`。备选（按推荐度）：
-> 1. Win32 `ShowWindow(SW_HIDE)`（已编译验证，最贴近原行为）
-> 2. 改"最小化到任务栏" `window.minimize_window()`（零风险，但改变交互语义）
-> 3. 关闭即退出、不做托盘（最省事，需产品确认）
+> **全迁移风险最高的一段**：GPUI 无公开 `Window::hide()`.备选（按推荐度）：
+> 1. Win32 `ShowWindow(SW_HIDE)`（已编译验证,最贴近原行为）
+> 2. 改"最小化到任务栏" `window.minimize_window()`（零风险,但改变交互语义）
+> 3. 关闭即退出、不做托盘（最省事,需产品确认）
 >
-> macOS 无此问题（`App::hide()` 可用），但产物含 dmg，需分支处理。
+> macOS 无此问题（`App::hide()` 可用）,但产物含 dmg,需分支处理.
 
 ### 6.11 托盘
 
@@ -575,9 +575,9 @@ pub fn build_tray(icon_rgba: Vec<u8>) -> anyhow::Result<tray_icon::TrayIcon> {
 }
 ```
 
-菜单事件跨线程 → 主线程：用 `MenuEvent::receiver()` + `cx.foreground_executor().to_send()` 投递，或更简单地在 `cx.spawn` 里轮询 `try_recv`。
+菜单事件跨线程 → 主线程：用 `MenuEvent::receiver()` + `cx.foreground_executor().to_send()` 投递,或更简单地在 `cx.spawn` 里轮询 `try_recv`.
 
-> **约束**：`tray-icon` 要求创建线程上有事件循环。GPUI 在 Windows 跑 `GetMessageW` 消息泵（`gpui-pre-windows/src/platform.rs:583` 已确认），因此在 `run` 闭包内创建满足条件。**编译已验证；运行时行为需 M3 人工验收。**
+> **约束**：`tray-icon` 要求创建线程上有事件循环.GPUI 在 Windows 跑 `GetMessageW` 消息泵（`gpui-pre-windows/src/platform.rs:583` 已确认）,因此在 `run` 闭包内创建满足条件.**编译已验证；运行时行为需 M3 人工验收.**
 
 ### 6.12 主题切换
 
@@ -592,7 +592,7 @@ fn toggle_theme(&mut self, cx: &mut Context<Self>) {
 }
 ```
 
-原 `index.css` 的 `bloom` 圆心扩散动画：可用 `Animation`/`AnimationExt` 做 `opacity`/`scale` 过渡；**首版建议省略**，主题瞬切即可，动画留到 M4。
+原 `index.css` 的 `bloom` 圆心扩散动画：可用 `Animation`/`AnimationExt` 做 `opacity`/`scale` 过渡；**首版建议省略**,主题瞬切即可,动画留到 M4.
 
 ### 6.13 复制行内容
 
@@ -621,7 +621,7 @@ window.push_notification(Notification::success("已复制"), cx);
 | `TrayIconBuilder` | `tray_icon::TrayIconBuilder` | 第三方 |
 | `MenuItem::with_id` | `tray_icon::menu::MenuItem::new` | — |
 | `app.exit(0)` | `cx.quit()` | — |
-| `plugin_dialog::open()` | `cx.prompt_for_paths(PathPromptOptions{..})` | 返回 oneshot，`.await` 后剥两层 |
+| `plugin_dialog::open()` | `cx.prompt_for_paths(PathPromptOptions{..})` | 返回 oneshot,`.await` 后剥两层 |
 | `plugin_clipboard::writeText` | `cx.write_to_clipboard(ClipboardItem::new_string(..))` | — |
 | `plugin_notification` | `window.push_notification(Notification::.., cx)` | 应用内通知更贴合 |
 | `tauri.conf.json` 窗口配置 | `WindowOptions { window_bounds, titlebar, .. }` | `Bounds::centered` |
@@ -633,15 +633,15 @@ window.push_notification(Notification::success("已复制"), cx);
 
 | # | 项 | 现状 | 方案 | 风险 |
 |---|---|---|---|---|
-| 1 | **窗口隐藏** | GPUI 无 `Window::hide`；Windows `Platform::hide()` 空实现 | Win32 `ShowWindow(SW_HIDE)` | **高**：`platform_window` 是 `pub(crate)`，只能走 `HasWindowHandle`；跨平台需分支 |
+| 1 | **窗口隐藏** | GPUI 无 `Window::hide`；Windows `Platform::hide()` 空实现 | Win32 `ShowWindow(SW_HIDE)` | **高**：`platform_window` 是 `pub(crate)`,只能走 `HasWindowHandle`；跨平台需分支 |
 | 2 | **系统托盘** | GPUI 无 | `tray-icon 0.27` | 中：须在 `run` 内创建；Linux 需 GTK3/libappindicator 或 ksni |
-| 3 | `panic = "abort"` | 现 `profile.release` 设了 abort | **首版改回 unwind** | 中：GPUI 用 `catch_unwind` 做 borrow 诊断，abort 会让"双重借用"变成进程静默消失 |
+| 3 | `panic = "abort"` | 现 `profile.release` 设了 abort | **首版改回 unwind** | 中：GPUI 用 `catch_unwind` 做 borrow 诊断,abort 会让"双重借用"变成进程静默消失 |
 | 4 | 全局快捷键 | 有插件权限但零调用 | 删除；如需 `global-hotkey 0.10` | 低 |
 | 5 | 文件关联 `["*"]` | Tauri 配置 | `cargo-packager` `file_associations` | 中：Windows 需写注册表并刷新 shell |
 | 6 | 单实例 | 当前也没做 | `interprocess 2.4` 或 `fslock` | 低：原行为就是多开 |
 | 7 | IME 中文输入 | WebView 由浏览器处理 | GPUI 内建 IME（`WM_IME_*`） | 中：需实测候选框定位 |
 | 8 | 可访问性 | DOM 语义 | `accesskit` 内建（`Role`/`accessibility_label`） | 低 |
-| 9 | 编译时间/体积 | 无（复用系统 WebView） | 537 crates，7GB target | 中：CI 需缓存；产物变大 |
+| 9 | 编译时间/体积 | 无（复用系统 WebView） | 537 crates,7GB target | 中：CI 需缓存；产物变大 |
 | 10 | 字体渲染差异 | 浏览器子像素 | GPUI 自绘 + `rustybuzz`/`ttf-parser` | 低：需目视对照截图 |
 | 11 | 大文件性能 | mmap + 稀疏索引 | **不变** | 低：core 不动 |
 | 12 | 高 DPI | WebView 自动 | 逻辑像素 + `scale_factor` | 低：需 125%/150% 验收 |
@@ -652,13 +652,13 @@ window.push_notification(Notification::success("已复制"), cx);
 | 里程碑 | 内容 | 验收标准 | 估时 |
 |---|---|---|---|
 | **M0 骨架** | workspace 加 `crates/peek-app`；`application/init/open_window`；空壳视图；`profile.dev.package` | `cargo run` 起空窗口 <3s（二次编译后） | 0.5d |
-| **M1 只读浏览** | `session.rs` + `get_lines`；`uniform_list`；TabBar；状态栏；`Ctrl+O`；拖放 | 打开 1GB 日志 <2s；滚动流畅；行号与内容严格对齐 | 3–4d |
-| **M2 查找/替换/跳转** | `search_file` 复用；`StyledText` 高亮；Dialog 承载；`Ctrl+G`；编码重开 | 搜索结果行号与 `line_number` 完全一致；替换后 diff 仅目标串 | 3–4d |
-| **M3 系统集成** | 托盘、关闭到托盘、`Ctrl+W`、主题切换、通知 | 点 X → 窗口消失但进程存活；托盘 show/quit 生效 | 2–3d |
+| **M1 只读浏览** | `session.rs` + `get_lines`；`uniform_list`；TabBar；状态栏；`Ctrl+O`；拖放 | 打开 1GB 日志 <2s；滚动流畅；行号与内容严格对齐 | 3-4d |
+| **M2 查找/替换/跳转** | `search_file` 复用；`StyledText` 高亮；Dialog 承载；`Ctrl+G`；编码重开 | 搜索结果行号与 `line_number` 完全一致；替换后 diff 仅目标串 | 3-4d |
+| **M3 系统集成** | 托盘、关闭到托盘、`Ctrl+W`、主题切换、通知 | 点 X → 窗口消失但进程存活；托盘 show/quit 生效 | 2-3d |
 | **M4 打磨** | 主题 token（对齐 Tailwind 色板）、bloom（可选）、可访问性、空状态 | 与 `docs/img/light.png`、`dark.png` 并排比对 | 2d |
-| **M5 打包回归** | `cargo-packager`；`fileAssociations`；CI；全量回归 | 安装后双击 `.txt` 唤起 Peek 并打开 | 1–2d |
+| **M5 打包回归** | `cargo-packager`；`fileAssociations`；CI；全量回归 | 安装后双击 `.txt` 唤起 Peek 并打开 | 1-2d |
 
-**总计 12–16 人日**。M1 结束设 Go/No-Go：若 `uniform_list` 在目标规模下滚动不达标，此时切换成本最低。
+**总计 12-16 人日**.M1 结束设 Go/No-Go：若 `uniform_list` 在目标规模下滚动不达标,此时切换成本最低.
 
 ## 10. 测试策略
 
@@ -687,11 +687,11 @@ fn typing_updates_preview(cx: &mut TestAppContext) {
 
 ## 11. 回滚方案
 
-1. **分支**：`feat/gpui` 承载全部新代码；`main` 保持 Tauri 可发布。
-2. **目录隔离**：新代码只出现在 `crates/peek-app/`，`src-tauri/`、`src/` 一律不动（除 workspace `members` 追加）。
-3. **可切换**：M0–M2 期间 `cargo run -p peek` 与 `pnpm tauri dev` 并存互不影响。
-4. **删除时机**：M5 验收通过后单独一个 commit 删除 `src-tauri/`、`src/`、`package.json`、`pnpm-lock.yaml`、`vite.config.ts`、`tsconfig*`、`tailwind*`、`postcss*`、`index.html`、`global.d.ts`。
-5. **触发回滚**：M1 滚动帧率不达标且 3 天内无解；或 M3 窗口隐藏不可靠且产品不接受"最小化"替代。
+1. **分支**：`feat/gpui` 承载全部新代码；`main` 保持 Tauri 可发布.
+2. **目录隔离**：新代码只出现在 `crates/peek-app/`,`src-tauri/`、`src/` 一律不动（除 workspace `members` 追加）.
+3. **可切换**：M0-M2 期间 `cargo run -p peek` 与 `pnpm tauri dev` 并存互不影响.
+4. **删除时机**：M5 验收通过后单独一个 commit 删除 `src-tauri/`、`src/`、`package.json`、`pnpm-lock.yaml`、`vite.config.ts`、`tsconfig*`、`tailwind*`、`postcss*`、`index.html`、`global.d.ts`.
+5. **触发回滚**：M1 滚动帧率不达标且 3 天内无解；或 M3 窗口隐藏不可靠且产品不接受"最小化"替代.
 
 ## 12. 参考资料
 
@@ -718,4 +718,4 @@ fn typing_updates_preview(cx: &mut TestAppContext) {
 | 13 个图标名 | `FolderOpen`/`Search`/`Replace`/`ArrowRight`/`Moon`/`Sun`/`Delete`/`Close`/`CaseSensitive`/`FileText`/`LoaderCircle`/`ChevronUp`/`ChevronDown` | ✅ 全部存在 |
 | CMake 依赖 | PATH 无 `cmake`/`cl` | ✅ 仍可编译 |
 
-**未验证**（文档中已标为风险）：托盘运行时行为、`SW_HIDE` 实际隐藏效果、IME 中文输入、macOS/Linux 平台。
+**未验证**（文档中已标为风险）：托盘运行时行为、`SW_HIDE` 实际隐藏效果、IME 中文输入、macOS/Linux 平台.

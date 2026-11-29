@@ -1,0 +1,3 @@
+// Window, taskbar and Alt-Tab icon. The id must be 1: that is the icon the
+// shell picks when the executable has no other.
+1 ICON "icons/icon.ico"

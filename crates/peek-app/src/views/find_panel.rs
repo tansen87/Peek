@@ -63,8 +63,8 @@ pub fn open(
 
   let title = match panel {
     Panel::Find => "查找",
-    Panel::Replace => "查找与替换",
-    Panel::Goto => "转到行",
+    Panel::Replace => "替换",
+    Panel::Goto => "跳转到行",
     Panel::Encoding => "用其它编码重新打开",
     Panel::None => return,
   };
@@ -113,51 +113,32 @@ pub fn open(
                     cx.notify();
                   },
                 ))
-                .child(flag(
-                  "peek-regex",
-                  "peek-regex-label",
-                  "正则表达式",
-                  use_regex,
-                  muted,
-                  weak.clone(),
-                  |app, value, _, cx| {
-                    app.use_regex = value;
-                    cx.notify();
-                  },
-                )),
+                // Only the search understands patterns: `replace_text` streams
+                // literal matches through the file, so a regex box here would
+                // promise something the replace path cannot do.
+                .when(panel == Panel::Find, |this| {
+                  this.child(flag(
+                    "peek-regex",
+                    "peek-regex-label",
+                    "正则表达式",
+                    use_regex,
+                    muted,
+                    weak.clone(),
+                    |app, value, _, cx| {
+                      app.use_regex = value;
+                      cx.notify();
+                    },
+                  ))
+                }),
             )
             .child(div().h(px(1.)).w_full().bg(border))
             .child(
+              // Destructive first, the two ways to run the search last: the
+              // pair the user reaches for sits on the right edge, and the one
+              // that writes to disk is kept away from them.
               h_flex()
                 .gap_2()
                 .justify_end()
-                .child(
-                  Button::new("find-visible")
-                    .small()
-                    .label("当前窗口")
-                    .on_click({
-                      let weak = weak.clone();
-                      move |_, window, cx| {
-                        weak.update(cx, |app, cx| app.search_visible(cx)).ok();
-                        window.close_all_dialogs(cx);
-                      }
-                    }),
-                )
-                .child(
-                  Button::new("find-file")
-                    .small()
-                    .primary()
-                    .label("整个文件")
-                    .on_click({
-                      let weak = weak.clone();
-                      move |_, window, cx| {
-                        weak
-                          .update(cx, |app, cx| app.search_whole_file(window, cx))
-                          .ok();
-                        window.close_all_dialogs(cx);
-                      }
-                    }),
-                )
                 .when(panel == Panel::Replace, |this| {
                   this.child(
                     Button::new("replace-all")
@@ -174,6 +155,39 @@ pub fn open(
                         }
                       }),
                   )
+                })
+                // "当前窗口 / 整个文件" choose where to *search*; replace always
+                // rewrites the whole file, so offering a scope here would be a
+                // choice that changes nothing.
+                .when(panel == Panel::Find, |this| {
+                  this
+                    .child(
+                      Button::new("find-visible")
+                        .small()
+                        .label("当前窗口")
+                        .on_click({
+                          let weak = weak.clone();
+                          move |_, window, cx| {
+                            weak.update(cx, |app, cx| app.search_visible(cx)).ok();
+                            window.close_all_dialogs(cx);
+                          }
+                        }),
+                    )
+                    .child(
+                      Button::new("find-file")
+                        .small()
+                        .primary()
+                        .label("整个文件")
+                        .on_click({
+                          let weak = weak.clone();
+                          move |_, window, cx| {
+                            weak
+                              .update(cx, |app, cx| app.search_whole_file(window, cx))
+                              .ok();
+                            window.close_all_dialogs(cx);
+                          }
+                        }),
+                    )
                 }),
             )
             .when(panel == Panel::Replace, |this| {

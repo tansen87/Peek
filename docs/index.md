@@ -69,8 +69,14 @@ crates/peek-app/            GPUI 应用(包名 peek,edition 2024)
   src/platform/mod.rs         boot:关闭→托盘、托盘、焦点、启动文件参数
   src/platform/tray.rs        tray-icon 0.27 + 120ms MenuEvent 轮询
   src/platform/window.rs      Win32 ShowWindow(SW_HIDE)(GPUI 没有 hide())
+  build.rs                    把 peek.rc 编成资源:窗口/任务栏图标
+  peek.rc                     `1 ICON "icons/icon.ico"`-id 必须是 1
   icons/                      托盘与打包图标;tray.rs 用 include_bytes!("../../icons/32x32.png")
 ```
+
+**两套图标,别混.**
+- **界面内的图标**(主题按钮的太阳/月亮、空状态的文件):lucide SVG,走 `gpui_kit::assets::Assets`,`Button::icon(IconName::X)`.
+- **窗口与任务栏图标**:Windows 只认 exe 自己的资源(`WindowOptions::icon` 标注为 X11 only),所以由 `build.rs` + `peek.rc` 在链接期嵌入 `icons/icon.ico`.删掉这两个文件图标就退回系统默认.
 
 ---
 
@@ -109,6 +115,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 | `pending_panel`, `pending_file_dialog`, `pending_path` | 只有 `&mut App` 没有 `Window` 时的请求,在**下一帧的 `main_view` 开头**消费 |
 | `focus_handle` | 根节点必须有;否则窗口里只剩输入框时 `Ctrl+F` 之类进不了视图 |
 | `_enter_*`, `_encoding_pick` | 订阅,持有到 app 生命周期;删了会话框就不响应回车 |
+| (不在 PeekApp 里) | 网格与结果面板的分割高度归 `ResizablePanelGroup` 的元素状态,按 `peek-split` 这个 id 存;命中数从 0 变正时面板数变化,高度会回到默认 |
 
 一次取窗上限:`MAX_LINES_PER_REQUEST = 1000`(`session.rs`).
 
@@ -126,11 +133,12 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 ## 7. UI 层约定
 
 - **颜色只能来自 `cx.theme()` 或 `theme::*`**.视图里出现十六进制就是错.色板集中在 `theme.rs`,派生量(`match_wash`、`hairline`、`gutter`)也是函数,便于跟主题一起变.
-- **主题切换必须分两步**:`Theme::change(mode, ..)` 先加载该模式的注册主题(顺带设置 `mode`),再用一次 `Theme::update` 铺我们自己的 `colors`。`change` 的加载**会覆盖 colors**,写在同一个闭包里等于白写。用 `change` 而不是 `update` 设 `mode`,是因为它即使 mode 没变也会重新加载——启动时 mode 恰好等于 `ThemeMode::default()`,用 `update` 会跳过加载,第一个调色板就和后续的不一致(§9 坑 1)。
-- **对话框一律走 `window.open_dialog`**(scrim、焦点陷阱、Esc、焦点恢复都由它管),`find_panel.rs` 只画字段。
-- **对话框里的受控组件每帧都要读实时状态,不能用 `open()` 时捕获的快照。** builder 每帧重跑,但闭包捕获的 `bool` 是打开那一刻的副本:`Checkbox` 画 `checked`、点击上报**相反值**,于是勾选框永远不显示勾、每次点击都上报 `true`(§9 坑 7)。正确写法是 `weak.upgrade()?.read(cx)`。
-- **勾选框的文字是控件的一部分。** `flag()` 把 `on_click` 挂在包住 `Label` 的 `div` 上、按 `!checked` 取反,点击文字与点击方框同一语义;`div` 同时带 id 和 `.test_support()`(后者是组件自身也在用的注册方式,否则测试点不到它)。不要在父容器上挂点击——点方框时会冒泡上去,一次点击变成两次取反。
-- 面板数据用 `PanelContext` **按值传递**。持有 `&mut PeekApp` 时**不要** `entity.read(cx)` 同一个 app,会触发 GPUI 的 double-borrow panic。
+- **每个控件样式读自己那组 token,不读它"叫"的那个语义色.** `Button::danger` 画的是 `button_danger` / `button_danger_foreground`(以及 hover/active),不是 `danger`.`ThemeColor` 的未赋值字段是**全透明**的,所以漏一组就等于画了一个占位但看不见的按钮(§9 坑 8).改完色板跑 `every_button_style_has_a_visible_colour`.
+- **主题切换必须分两步**:`Theme::change(mode, ..)` 先加载该模式的注册主题(顺带设置 `mode`),再用一次 `Theme::update` 铺我们自己的 `colors`.`change` 的加载**会覆盖 colors**,写在同一个闭包里等于白写.用 `change` 而不是 `update` 设 `mode`,是因为它即使 mode 没变也会重新加载——启动时 mode 恰好等于 `ThemeMode::default()`,用 `update` 会跳过加载,第一个调色板就和后续的不一致(§9 坑 1).
+- **对话框一律走 `window.open_dialog`**(scrim、焦点陷阱、Esc、焦点恢复都由它管),`find_panel.rs` 只画字段.
+- **对话框里的受控组件每帧都要读实时状态,不能用 `open()` 时捕获的快照.** builder 每帧重跑,但闭包捕获的 `bool` 是打开那一刻的副本:`Checkbox` 画 `checked`、点击上报**相反值**,于是勾选框永远不显示勾、每次点击都上报 `true`(§9 坑 7).正确写法是 `weak.upgrade()?.read(cx)`.
+- **勾选框的文字是控件的一部分.** `flag()` 把 `on_click` 挂在包住 `Label` 的 `div` 上、按 `!checked` 取反,点击文字与点击方框同一语义;`div` 同时带 id 和 `.test_support()`(后者是组件自身也在用的注册方式,否则测试点不到它).不要在父容器上挂点击——点方框时会冒泡上去,一次点击变成两次取反.
+- 面板数据用 `PanelContext` **按值传递**.持有 `&mut PeekApp` 时**不要** `entity.read(cx)` 同一个 app,会触发 GPUI 的 double-borrow panic.
 - 快捷键链路:`main.rs` 的 `KeyBinding` → `lib.rs` 的 `actions!` → `main_view` 根节点 `on_action`.根节点的 `on_action` 是 **capture** 语义,否则 `InputState` 会在冒泡阶段吞掉 `Ctrl+F/H/G`.
 - ⚠️ **Action 名不等于行为**:`CloseTab` 实际执行的是 `close_panel`(`Ctrl+W`、`Ctrl+F4`、`Esc` 都只关面板).**关标签页只有标签上的 × 按钮**(`close_tab`).README 的「关闭 Ctrl+W」是历史文案.
 - ⚠️ **在辅助函数里构造的、会进 a11y 树的元素(带 role 的 `Label`、`Button`、`Checkbox`)必须给显式 id.** GPUI 对没写 id 的元素用**源码位置**当 `ElementId`;同一个辅助函数被调用两次,两个元素就共用一个 id(§9 坑 6,会直接崩进程).`Checkbox::new("peek-case")`、`Label::new(..).id("peek-case-label")` 这种写法是必需的,不是冗余.
@@ -153,8 +161,8 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 
 **坑 1:深色模式切不动.**
 `theme::install` 只写 `theme.colors` 不写 `theme.mode`;`ThemeMode` 默认 `Light`,于是 `toggle` 每次算出 "Dark"、又装一遍深色,画面不变、图标还反着.
-→ 守卫:`install` 用 `Theme::change(mode, ..)` 加载注册主题(同时设好 `mode`),再第二次 `update` 铺色板。
-→ 测试:`views::tests::toggling_the_theme_flips_the_mode_and_the_palette`、`installing_light_lands_on_a_light_page`(后者断言两个模式的 page 色值,盯住"启动即浅色"这条路径)。
+→ 守卫:`install` 用 `Theme::change(mode, ..)` 加载注册主题(同时设好 `mode`),再第二次 `update` 铺色板.
+→ 测试:`views::tests::toggling_the_theme_flips_the_mode_and_the_palette`、`installing_light_lands_on_a_light_page`(后者断言两个模式的 page 色值,盯住"启动即浅色"这条路径).
 
 **坑 2:打开比视口矮的文件 / 滚到文末 → CPU 占满、每帧重读磁盘.**
 两个源同时存在:(a)`UniformList::measure_item` 每帧用 `ix..ix+1`(默认 `0..1`)调**同一个 item builder** 量行高,`ensure_range` 把"量第 0 行"当成"用户滚到第 0 行",把窗口拉回顶部;(b)§6 那条多出来的行让"未覆盖"永远成立,于是每帧重读同一段.
@@ -173,12 +181,17 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 `find_panel.rs` 的 `flag()` 里 `Label::new(text)` 没写 id → GPUI 退回用源码位置当 `ElementId`;`flag()` 被调用两次(区分大小写 / 正则),两个 `Label` 拿到同一个 id、同一个父路径,于是同一个 a11y 节点被推两次.debug 构建里 `A11yNodeBuilder::can_push` 直接 panic(`0xc0000409`),release 里会静默丢节点.
 → 守卫:`flag()` 增加 `label_id` 参数,`Label::new(text).id(label_id)`.
 → **测试测不出来**:`#[gpui_kit::test]` 的窗口从不激活 a11y(它由 AccessKit 在系统有 AT 客户端时点亮),所以 40 个测试全绿也照样崩.复查方式:临时把 `gpui-pre/src/window.rs` 里的 `a11y_active_flag` 初始值改成 `true`、`cargo clean -p gpui-pre` 后重建,再手动点开每个面板(或让启动代码直接 `open_panel`);确认无 `Duplicate a11y node id` 后**务必还原**该文件并再 `cargo clean -p gpui-pre` 一次(cargo 不会因为 registry 源码被改而自动重编).
-→ 已按此方法验过四个面板(find/replace/goto/encoding)且同时打开 30 行文件(覆盖行网格)。
+→ 已按此方法验过四个面板(find/replace/goto/encoding)且同时打开 30 行文件(覆盖行网格).
 
-**坑 7:「区分大小写」「正则表达式」两个勾选框点了没反应。**
-`find_panel::open` 的 builder 闭包捕获了 `case_sensitive` / `use_regex` 两个 `bool`,它们是**打开对话框那一刻**的副本。`Checkbox` 是受控元素:画 `checked`、点击上报相反值。于是每次都拿 `false` 去画 → 永远不显示勾;每次点击都算出 `true` → 第二次也点不回 `false`,看起来就是"死"的(但搜索其实真的用了 `true`)。
-→ 守卫:builder 每帧 `weak_for_build.upgrade()?.read(cx)` 读实时值,快照只当兜底。
-→ 测试:`views::tests::the_find_flags_toggle_from_live_state`(点一次开、重画后点第二次关,验证两个 flag 互不牵连,最后点文字同样能开关)。去掉守卫后该测试立即失败。
+**坑 7:「区分大小写」「正则表达式」两个勾选框点了没反应.**
+`find_panel::open` 的 builder 闭包捕获了 `case_sensitive` / `use_regex` 两个 `bool`,它们是**打开对话框那一刻**的副本.`Checkbox` 是受控元素:画 `checked`、点击上报相反值.于是每次都拿 `false` 去画 → 永远不显示勾;每次点击都算出 `true` → 第二次也点不回 `false`,看起来就是"死"的(但搜索其实真的用了 `true`).
+→ 守卫:builder 每帧 `weak_for_build.upgrade()?.read(cx)` 读实时值,快照只当兜底.
+→ 测试:`views::tests::the_find_flags_toggle_from_live_state`(点一次开、重画后点第二次关,验证两个 flag 互不牵连,最后点文字同样能开关).去掉守卫后该测试立即失败.
+
+**坑 8:「替换全部」按钮看不见,于是「当前窗口 / 整个文件」离右边缘差一截.**
+`theme.rs` 只给 `danger` / `danger_foreground` 赋了值,没有 `button_danger` 一组.`Button::danger` 画的是 `button_danger`,而 `ThemeColor` 未赋值的字段是 **alpha = 0**,于是这个按钮透明、但仍占位——它一直压在最右边,把两个可见按钮挡在了离边缘 50px 的地方.用户看到的"按钮没靠右"其实是"右边有个隐形按钮".
+→ 守卫:`theme.rs` 里把 `button` / `button_primary` / `button_secondary` / `button_danger` / `button_warning` / `button_success` / `button_info` 各组的 base+hover+active+foreground 全部赋值(两套色板都要),语义色也补齐 `*_hover` / `*_active`.
+→ 测试:`views::tests::every_button_style_has_a_visible_colour`(逐组断言 alpha > 0,去掉任意一组立刻失败)、`the_scope_buttons_keep_the_right_edge`(有无危险按钮时,「整个文件」的右边缘必须一致).
 
 ---
 
@@ -188,7 +201,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 - 注释写"为什么"(英文),用户可见字符串用中文.已有注释里引用的旧实现(React/Tauri)是**历史对照**,不是待办.
 - 错误用 `anyhow::Result`;UI 线程不做磁盘 IO;非测试代码不 `unwrap()`(`main.rs` 开窗那一处 `expect` 是唯一例外).
 - 平台分支:`#[cfg(windows)]` 之外**必须**留可用的 fallback(`window.rs` 里隐藏失败就 `minimize_window()`),因为只有 Windows 被实测.
-- 依赖克制:目前只有 `gpui-kit`、`tray-icon`、`png`、`encoding_rs(_io)`、`regex`、`log`、`env_logger`、`anyhow`、`windows`/`raw-window-handle`.加依赖前先问一下.
+- 依赖克制:目前只有 `gpui-kit`、`tray-icon`、`png`、`encoding_rs(_io)`、`regex`、`log`、`env_logger`、`anyhow`、`windows`/`raw-window-handle`;build-dependencies 只有 `embed-resource`(嵌图标).加依赖前先问一下.
 
 ---
 
@@ -197,6 +210,9 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 | 想改 | 去这几个文件 |
 |---|---|
 | 行网格的样子(行高、行号列、命中高亮) | `views/main_view.rs`(`ROW_HEIGHT`、`GUTTER_WIDTH`、`line_grid`)+ `theme.rs` 的派生函数 |
+| 结果面板的高度与拖拽分割线 | `views/main_view.rs` 的 `body`(`v_resizable` + `resizable_panel().size/size_range`)、`results_strip` 的 `h_full`/`flex_1` |
+| 行网格的滚动条 / 横向滚动 | `views/main_view.rs` 的 `grid_area`(两条 `Scrollbar` 共用列表的 `base_handle`)、`line_grid` 里 `with_width_from_item` + `ListHorizontalSizingBehavior::Unconstrained`、`app.rs` 的 `longest_line_row` |
+| 窗口/任务栏图标 | `build.rs` + `peek.rc` + `icons/icon.ico` |
 | 工具栏/标签条/状态栏文案与按钮 | `views/main_view.rs`(`toolbar`/`tab_strip`/`status_bar`/`meta_text`) |
 | 某个对话框的字段与交互 | `views/find_panel.rs`(只画字段)+ `actions.rs`(`open_panel`/`close_panel` 的状态机) |
 | 快捷键 | `main.rs` 的 `bind_keys` + `lib.rs` 的 `actions!` + `main_view` 的 `on_action` |
@@ -212,9 +228,11 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 
 - 仅 Windows 实测.Linux 要起托盘需给 `tray-icon` 加 `ksni` 或 `libappindicator` feature;macOS 完全未验证.
 - 没有安装器/打包链路(旧 `tauri.conf.json` 里的文件关联、MSI 都随 Tauri 删了).
-- 主题选择、最近打开列表**不持久化**;每次启动固定浅色(`main.rs` 里 `install(cx, ThemeMode::Light)`),`Ctrl+T` 可切到深色但重启会回到浅色。
+- 主题选择、最近打开列表**不持久化**;每次启动固定浅色(`main.rs` 里 `install(cx, ThemeMode::Light)`),`Ctrl+T` 可切到深色但重启会回到浅色.
 - 全局快捷键未重新实现(旧 Tauri 插件装了但前端从未注册,等于零成本丢弃).
 - 「关标签页」没有键盘路径(§7 的 `CloseTab` 命名坑).
+- **替换只有「全部替换」,且是字面匹配**:`replace_text` 固定 `replace_all = true`、`perform_streaming_replace` 不分正则.所以替换对话框里没有「当前窗口 / 整个文件」(范围对"整文件重写"无意义),也没有「正则表达式」勾选——只留了真正生效的「区分大小写」.要做正则替换得改 `session::perform_streaming_replace` 的分块匹配逻辑.
+- 横向滚动会带着行号列一起左移(`uniform_list` 只有一个滚动面,行号是行的一部分).要固定行号列得拆成两条列表共用一个滚动句柄,尚未做.
 - `docs/` 下两份迁移方案描述的是已删除的旧栈,不能当作现状依据.
 
 ---

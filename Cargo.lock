@@ -5327,6 +5327,7 @@ name = "peek"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "embed-resource",
  "encoding_rs",
  "encoding_rs_io",
  "env_logger",

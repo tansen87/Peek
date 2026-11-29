@@ -758,3 +758,274 @@ fn installing_light_lands_on_a_light_page(cx: &mut TestAppContext) {
     assert_eq!(Theme::global(cx).background, dark_page);
   });
 }
+
+/// The grid has to scroll on both axes: a log line is routinely wider than the
+/// window, and before this there was no way to reach its tail at all.
+#[gpui_kit::test]
+fn the_grid_scrolls_sideways_over_the_widest_line(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("wide.txt");
+  {
+    use std::io::Write as _;
+    let mut file = std::fs::File::create(&path).unwrap();
+    let filler: String = std::iter::repeat_n("abcdefghij", 30).collect();
+    // 30 rows of short text plus one long line, so the measured row is not 0.
+    for i in 0..30 {
+      writeln!(file, "line {i}").unwrap();
+    }
+    writeln!(file, "line 30 {filler}").unwrap();
+    for i in 31..60 {
+      writeln!(file, "line {i}").unwrap();
+    }
+  }
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.longest_line_row(), Some(30), "the wide line is the one measured");
+    let max = app.scroll.0.borrow().base_handle.max_offset();
+    assert!(
+      max.x > px(100.),
+      "a line wider than the viewport must give the grid something to scroll: {max:?}"
+    );
+  });
+
+  // The vertical axis is still the list's: a long file keeps its own range.
+  let tall = dir.path().join("tall.txt");
+  sample(&tall, 3000);
+  open(&app, &mut cx, &tall);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  app.update(&mut cx, |app, _| {
+    let max = app.scroll.0.borrow().base_handle.max_offset();
+    assert!(max.y > px(10_000.), "a 3000-line file scrolls down: {max:?}");
+  });
+
+  // A file that fits the window keeps both bars at zero.
+  let narrow = dir.path().join("narrow.txt");
+  sample(&narrow, 5);
+  open(&app, &mut cx, &narrow);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  app.update(&mut cx, |app, _| {
+    let max = app.scroll.0.borrow().base_handle.max_offset();
+    assert_eq!(max.x, px(0.), "nothing to scroll sideways: {max:?}");
+  });
+  teardown(&mut cx);
+}
+
+/// The four text buttons are one row of peers and must read as one row: an
+/// extra `div().w(px(8.))` between "打开" and "查找" — a leftover from when the
+/// buttons were icons — made that single gap three times the others.
+#[gpui_kit::test]
+fn the_toolbar_buttons_are_evenly_spaced(cx: &mut TestAppContext) {
+  let (app, mut cx) = boot(cx);
+  let dir = temp_dir();
+  let path = dir.path().join("spacing.txt");
+  sample(&path, 20);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  let gaps = cx.update(|window, _| {
+    let mut gaps = Vec::new();
+    let mut previous: Option<gpui_kit::Bounds<gpui_kit::Pixels>> = None;
+    for id in ["open", "find", "replace", "goto"] {
+      let bounds = window.find(id).bounds();
+      if let Some(prev) = previous {
+        gaps.push(bounds.origin.x - (prev.origin.x + prev.size.width));
+      }
+      previous = Some(bounds);
+    }
+    gaps
+  });
+
+  assert_eq!(gaps.len(), 3, "three gaps between four buttons");
+  for (ix, gap) in gaps.iter().enumerate() {
+    assert!(
+      (*gap - gaps[0]).abs() < gpui_kit::px(0.51),
+      "gap {ix} is {gap:?}, gap 0 is {:?}; the row is uneven",
+      gaps[0]
+    );
+  }
+  teardown(&mut cx);
+}
+
+/// Every button style paints its own token group, so a token left at the
+/// palette's transparent default is a button-shaped hole that still takes
+/// space. `Button::danger` was exactly that.
+#[gpui_kit::test]
+fn every_button_style_has_a_visible_colour(cx: &mut TestAppContext) {
+  cx.update(gpui_kit::init);
+  for mode in [ThemeMode::Light, ThemeMode::Dark] {
+    cx.update(|cx| crate::theme::install(cx, mode));
+    cx.update(|cx| {
+      let theme = Theme::global(cx);
+      let groups = [
+        ("button", theme.button),
+        ("button_hover", theme.button_hover),
+        ("button_active", theme.button_active),
+        ("button_foreground", theme.button_foreground),
+        ("button_primary", theme.button_primary),
+        ("button_primary_hover", theme.button_primary_hover),
+        ("button_primary_active", theme.button_primary_active),
+        ("button_primary_foreground", theme.button_primary_foreground),
+        ("button_secondary", theme.button_secondary),
+        ("button_secondary_hover", theme.button_secondary_hover),
+        ("button_secondary_active", theme.button_secondary_active),
+        ("button_secondary_foreground", theme.button_secondary_foreground),
+        ("button_danger", theme.button_danger),
+        ("button_danger_hover", theme.button_danger_hover),
+        ("button_danger_active", theme.button_danger_active),
+        ("button_danger_foreground", theme.button_danger_foreground),
+        ("button_warning", theme.button_warning),
+        ("button_warning_hover", theme.button_warning_hover),
+        ("button_warning_active", theme.button_warning_active),
+        ("button_warning_foreground", theme.button_warning_foreground),
+        ("button_success", theme.button_success),
+        ("button_success_hover", theme.button_success_hover),
+        ("button_success_active", theme.button_success_active),
+        ("button_success_foreground", theme.button_success_foreground),
+        ("button_info", theme.button_info),
+        ("button_info_hover", theme.button_info_hover),
+        ("button_info_active", theme.button_info_active),
+        ("button_info_foreground", theme.button_info_foreground),
+      ];
+      for (name, color) in groups {
+        assert!(
+          color.a > 0.0,
+          "{name} is transparent in {mode:?}; a button drawn with it is invisible"
+        );
+      }
+    });
+  }
+}
+
+/// "当前窗口 / 整个文件" answer where to search; a replace always rewrites the
+/// whole file (`text_ops::replace_text(.., replace_all = true, ..)`), and the
+/// replace itself streams literal matches, so neither the scope pair nor the
+/// regex flag has anything to change in that dialog.
+#[gpui_kit::test]
+fn the_replace_dialog_offers_only_the_replace_action(cx: &mut TestAppContext) {
+  let (app, mut cx) = boot(cx);
+
+  app.update_in(&mut cx, |app, window, cx| {
+    app.open_panel(Panel::Find, window, cx)
+  });
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  let find_right = cx.update(|window, _| {
+    let bounds = window.find("find-file").bounds();
+    bounds.origin.x + bounds.size.width
+  });
+
+  app.update_in(&mut cx, |app, window, cx| {
+    app.toggle_panel(Panel::Replace, window, cx)
+  });
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  let (replace_right, scope_present, regex_present, case_present) =
+    cx.update(|window, _| {
+      let replace = window.find("replace-all").bounds();
+      (
+        replace.origin.x + replace.size.width,
+        window.try_find("find-visible").is_some() || window.try_find("find-file").is_some(),
+        window.try_find("peek-regex").is_some(),
+        window.try_find("peek-case").is_some(),
+      )
+    });
+
+  assert!(!scope_present, "a replace has no scope to choose");
+  assert!(!regex_present, "replace matches literally; the box would lie");
+  assert!(case_present, "case sensitivity does apply to replace");
+  assert_eq!(
+    replace_right, find_right,
+    "the single action sits where the find dialog's last button sits"
+  );
+  teardown(&mut cx);
+}
+
+/// The divider above the results strip drags. Five rows is a peek, and the only
+/// other way to reach the tenth hit was to click through the first five.
+#[gpui_kit::test]
+fn the_results_strip_drags_taller(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("hits.txt");
+  sample(&path, 200);
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  app.update_in(&mut cx, |app, window, cx| {
+    app.query.update(cx, |state, cx| state.set_value("needle", window, cx));
+    app.search_visible(cx);
+  });
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  let divider = gpui_kit::ElementId::NamedInteger("resizable-handle".into(), 0);
+  let (handle, before) = cx.update(|window, _| {
+    (window.find(divider.clone()).bounds(), window.find("clear-search").bounds())
+  });
+  let from = gpui_kit::point(
+    handle.origin.x + handle.size.width / 2.0,
+    handle.origin.y + handle.size.height / 2.0,
+  );
+  cx.update(|window, cx| window.drag(from, from - gpui_kit::point(px(0.), px(120.)), cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  let after = cx.update(|window, _| window.find("clear-search").bounds());
+  let grew = before.origin.y - after.origin.y;
+  assert!(
+    (grew - px(120.)).abs() <= px(2.),
+    "the strip should grow by the drag distance, grew {grew:?}"
+  );
+  assert_eq!(
+    before.origin.x, after.origin.x,
+    "the strip stays full width while its height changes"
+  );
+  teardown(&mut cx);
+}
+
+/// Without hits there is nothing to split, and the grid keeps the whole body.
+#[gpui_kit::test]
+fn the_divider_only_exists_with_results(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("quiet.txt");
+  sample(&path, 40);
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  let divider = gpui_kit::ElementId::NamedInteger("resizable-handle".into(), 0);
+  assert!(
+    cx.update(|window, _| window.try_find(divider.clone())).is_none(),
+    "no results, no divider"
+  );
+
+  app.update_in(&mut cx, |app, window, cx| {
+    app.query.update(cx, |state, cx| state.set_value("needle", window, cx));
+    app.search_visible(cx);
+  });
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  assert!(
+    cx.update(|window, _| window.try_find(divider)).is_some(),
+    "the divider appears with the first hit"
+  );
+  teardown(&mut cx);
+}

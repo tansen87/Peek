@@ -16,6 +16,7 @@
 
 ## 改之前
 
+- **不要删 `crates/peek-app/build.rs` 与 `peek.rc`**:窗口和任务栏图标靠它们在链接期嵌进 exe(`WindowOptions::icon` 仅 X11 有效).界面内的 lucide SVG 图标是另一套,走 `gpui_kit::assets`.
 - 触及 `PeekApp` 的状态不变量(`docs/index.md` §5)或 `get_lines` 的引擎契约(§6,`lines.len()` 在文末合法地比 `line_count` 少 1),先补一个会失败的测试再改实现.
 - UI 线程不读磁盘:重活一律 `cx.background_spawn`,结果用 `this.update_in` 落状态.同步孪生 `*_blocking` 只给测试用.
 - 颜色只能来自 `cx.theme()` 或 `theme::*`,视图里不写十六进制.
