@@ -242,6 +242,19 @@ impl PeekApp {
     cx.notify();
   }
 
+  /// The hit the strip is standing on, as the line it sits on and its byte
+  /// range inside that line.
+  ///
+  /// The grid recomputes the ranges of every line it paints, so a hit is only
+  /// recognisable there by its line plus its range: the same range on another
+  /// line is a different hit.
+  pub fn current_hit(&self) -> Option<(usize, Range<usize>)> {
+    self
+      .matches
+      .get(self.current_match)
+      .map(|m| (m.line_number, m.content_range()))
+  }
+
   /// Move to the next (`delta > 0`) or previous hit and keep the bar open.
   ///
   /// Wraps at both ends: in a 40-hit search the useful motion is "keep going",

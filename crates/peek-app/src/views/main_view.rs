@@ -291,6 +291,11 @@ impl PeekApp {
 
     let wash = theme::match_wash(cx);
     let line_wash = theme::match_line_wash(cx);
+    // The hit the strip is standing on is drawn solid instead of washed: with
+    // thirty pale hits on screen, "which one did the arrows move to" is the only
+    // question the grid has to answer.
+    let focus_bg = cx.theme().warning;
+    let focus_fg = cx.theme().warning_foreground;
     let gutter_bg = theme::gutter(cx);
     let gutter_fg = cx.theme().muted_foreground;
     let code_fg = cx.theme().foreground;
@@ -303,6 +308,9 @@ impl PeekApp {
     let matcher = crate::actions::Matcher::new(&query, self.use_regex, self.case_sensitive).ok();
     let matched_lines: std::collections::HashSet<usize> =
       self.matches.iter().map(|m| m.line_number).collect();
+    let current = self.current_hit();
+    let current_line = current.as_ref().map(|(line, _)| *line);
+    let current_range = current.map(|(_, range)| range);
 
     uniform_list(
       "peek-lines",
@@ -332,13 +340,21 @@ impl PeekApp {
                   m.ranges(&text)
                     .into_iter()
                     .map(|range| {
-                      (
-                        range,
+                      let focused = current_line == Some(line_number)
+                        && current_range.as_ref() == Some(&range);
+                      let style = if focused {
+                        HighlightStyle {
+                          background_color: Some(focus_bg),
+                          color: Some(focus_fg),
+                          ..Default::default()
+                        }
+                      } else {
                         HighlightStyle {
                           background_color: Some(wash),
                           ..Default::default()
-                        },
-                      )
+                        }
+                      };
+                      (range, style)
                     })
                     .collect::<Vec<_>>()
                 })
@@ -426,7 +442,9 @@ impl PeekApp {
     };
     let total = self.total_matches;
     let matches = self.matches.clone();
+    let current_match = self.current_match;
     let hairline = theme::hairline(cx);
+    let line_wash = theme::match_line_wash(cx);
 
     v_flex()
       .id("results-strip")
@@ -470,10 +488,14 @@ impl PeekApp {
               .px_3()
               .gap_3()
               .items_center()
+              // The row the arrows are standing on is the same hit as the grid's
+              // solid block, so the two views have to agree on which one that is.
+              .when(ix == current_match, |this| this.bg(line_wash))
               .hover(|this| this.bg(cx.theme().list_hover))
               // The strip stays open while the reader browses hits: jumping is
               // `reveal`, not a one-shot `goto`, which would close the bar.
               .on_click(cx.listener(move |this, _, window, cx| {
+                this.current_match = ix;
                 this.reveal_line(line, window, cx)
               }))
               .child(

@@ -321,6 +321,125 @@ fn the_strip_flags_toggle_and_recount(cx: &mut TestAppContext) {
   teardown(&mut cx);
 }
 
+/// Enter commits the search and leaves the strip up: refining a pattern is a
+/// run of Enter presses, and closing the bar after each one makes every
+/// refinement start with another `Ctrl+F`.
+#[gpui_kit::test]
+fn enter_in_the_query_keeps_the_strip_open(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("enter.txt");
+  sample(&path, 30);
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let handle = app.read(cx).focus_handle.clone();
+    handle.focus(window, cx);
+  });
+  cx.dispatch_action(crate::Find);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  app.update_in(&mut cx, |app, window, cx| {
+    app.query.update(cx, |state, cx| state.set_value("needle", window, cx));
+  });
+  cx.simulate_keystrokes("enter");
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.panel, Panel::Find, "Enter keeps the strip open");
+    assert_eq!(app.total_matches, 6, "and still runs the search");
+  });
+  assert!(
+    cx.update(|window, _| window.try_find("peek-case")).is_some(),
+    "the field and its toggles stay on screen"
+  );
+  teardown(&mut cx);
+}
+
+/// The arrows, not Enter, walk the hits. Enter in the field is the search
+/// itself (and puts the strip away); Up/Down keep it open and only move the
+/// current hit, which is what the two buttons next to the count do.
+/// The strip has to say which hit it stands on, and the only handle the grid
+/// has is the hit's line plus its byte range: it recomputes the ranges of every
+/// line it paints and marks the one that matches. A range in another unit
+/// (chars, say) would quietly leave every hit looking alike, so pin it against
+/// the same per-line matcher the grid uses — with a multi-byte char in front of
+/// the hit, so bytes and chars differ.
+#[gpui_kit::test]
+fn the_current_hit_is_the_range_the_grid_highlights(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("current.txt");
+  std::fs::write(&path, "α needle one\nfiller\nneedle two\n").unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  app.update_in(&mut cx, |app, window, cx| {
+    app.query.update(cx, |state, cx| state.set_value("needle", window, cx));
+    app.search_visible(cx);
+  });
+  let matcher = crate::actions::Matcher::new("needle", false, false).unwrap();
+
+  app.update(&mut cx, |app, _| {
+    let (line, range) = app.current_hit().expect("the first hit is current");
+    assert_eq!(line, 1);
+    assert_eq!(
+      matcher.ranges(&app.lines[0]).first().cloned(),
+      Some(range),
+      "the current hit is one of the ranges the grid recomputes"
+    );
+  });
+
+  app.update_in(&mut cx, |app, window, cx| app.step_match(1, window, cx));
+  app.update(&mut cx, |app, _| {
+    let (line, range) = app.current_hit().expect("stepping selects the next hit");
+    assert_eq!(line, 3, "Down moved to the second hit's line");
+    assert_eq!(matcher.ranges(&app.lines[2]).first().cloned(), Some(range));
+  });
+  teardown(&mut cx);
+}
+
+#[gpui_kit::test]
+fn arrow_keys_step_through_the_matches(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("arrows.txt");
+  sample(&path, 40);
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  app.update(&mut cx, |app, cx| app.request_panel(Panel::Find, cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  app.update_in(&mut cx, |app, window, cx| {
+    app.query.update(cx, |state, cx| state.set_value("needle", window, cx));
+    app.search_visible(cx);
+  });
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.total_matches, 8, "eight hits in the loaded window");
+    assert_eq!(app.current_match, 0);
+  });
+
+  cx.simulate_keystrokes("down");
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.current_match, 1, "Down moves to the next hit");
+    assert_eq!(app.panel, Panel::Find, "and leaves the strip open");
+  });
+
+  cx.simulate_keystrokes("up");
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.current_match, 0, "Up walks back");
+  });
+  teardown(&mut cx);
+}
+
 #[gpui_kit::test]
 fn toolbar_buttons_open_the_strip(cx: &mut TestAppContext) {
   let (app, mut cx) = boot(cx);

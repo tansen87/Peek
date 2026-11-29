@@ -12,7 +12,7 @@
 //! colour in it is the amber of an engaged toggle and of the hit count when the
 //! count is the thing to look at.
 
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariants, Toggle};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{
@@ -51,9 +51,21 @@ impl PeekApp {
       // (its "Input" context) outranks anything scoped to this container — so
       // the close has to happen here, before the key reaches the field.
       .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-        if event.keystroke.key == "escape" {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
           cx.stop_propagation();
           this.close_panel(window, cx);
+          return;
+        }
+        // `up`/`down` are caught here for the same reason: the field binds them
+        // to `MoveUp`/`MoveDown`. While a strip panel is open they mean "walk
+        // the hits", so they must not reach the field as caret motion.
+        if (key == "up" || key == "down")
+          && this.panel != Panel::Goto
+          && !event.keystroke.modifiers.modified()
+        {
+          cx.stop_propagation();
+          this.step_match(if key == "up" { -1 } else { 1 }, window, cx);
         }
       }))
       .child(self.find_row(window, cx));
@@ -131,7 +143,7 @@ impl PeekApp {
               .ghost()
               .xsmall()
               .icon(IconName::ArrowUp)
-              .tooltip("上一个  Shift+Enter")
+              .tooltip("上一个  ↑")
               .disabled(total == 0)
               .on_click(cx.listener(|this, _, window, cx| this.step_match(-1, window, cx))),
           )
@@ -140,7 +152,7 @@ impl PeekApp {
               .ghost()
               .xsmall()
               .icon(IconName::ArrowDown)
-              .tooltip("下一个  Enter")
+              .tooltip("下一个  ↓")
               .disabled(total == 0)
               .on_click(cx.listener(|this, _, window, cx| this.step_match(1, window, cx))),
           )
@@ -178,7 +190,7 @@ impl PeekApp {
           .child(Input::new(&self.replacement).small().w_full()),
       )
       .child(
-        Label::new("写回磁盘，先备份 .bak；正则可用 $1 引用分组")
+        Label::new("写回磁盘，先备份 .bak; 正则可用 $1 引用分组")
           .text_xs()
           .text_color(muted),
       )
@@ -196,11 +208,17 @@ impl PeekApp {
 
   /// A square toggle for a search flag: engaged is amber on wash, idle is
   /// muted text with no fill, so the row stays quiet when neither is on.
+  ///
+  /// A `Toggle` rather than a bare `div` for the tooltip: the glyphs (`Aa`,
+  /// `.*`) are a shorthand no first-time reader can decode, so each one has to
+  /// name itself on hover — and it has to appear where the buttons' tooltips
+  /// appear, above the strip. Only the component tooltip is anchored to its
+  /// trigger; the native `div().tooltip()` follows the pointer instead.
   fn toggle(
     &self,
     id: &'static str,
     glyph: &'static str,
-    _tooltip: &'static str,
+    tooltip: &'static str,
     active: bool,
     cx: &mut Context<Self>,
   ) -> AnyElement {
@@ -208,32 +226,33 @@ impl PeekApp {
     let accent = cx.theme().warning;
     let muted = cx.theme().muted_foreground;
     let mono = cx.theme().mono_font_family.clone();
-    let hover = cx.theme().list_hover;
+    let weak = cx.entity().downgrade();
 
-    div()
-      .id(id)
-      .test_support()
-      .h(px(20.))
+    Toggle::new(id)
+      .xsmall()
       .w(px(24.))
-      .flex()
-      .items_center()
-      .justify_center()
+      .h(px(20.))
       .rounded(px(4.))
       .cursor_pointer()
       .text_size(px(11.))
       .font_family(mono)
+      .checked(active)
       .when(active, |this| this.bg(wash).text_color(accent))
       .when(!active, |this| this.text_color(muted))
-      .hover(move |this| this.bg(hover))
-      .on_click(cx.listener(move |this, _, _, cx| this.flip_flag(id, cx)))
-      .child(glyph)
+      .tooltip(tooltip)
+      .label(glyph)
+      .on_click(move |next, _, cx| {
+        if let Some(this) = weak.upgrade() {
+          this.update(cx, |this, cx| this.set_flag(id, *next, cx));
+        }
+      })
       .into_any_element()
   }
 
-  fn flip_flag(&mut self, id: &'static str, cx: &mut Context<Self>) {
+  fn set_flag(&mut self, id: &'static str, on: bool, cx: &mut Context<Self>) {
     match id {
-      "peek-case" => self.case_sensitive = !self.case_sensitive,
-      "peek-regex" => self.use_regex = !self.use_regex,
+      "peek-case" => self.case_sensitive = on,
+      "peek-regex" => self.use_regex = on,
       _ => return,
     }
     // A flag changes what counts as a hit, so the hits have to be recounted;

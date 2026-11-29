@@ -144,7 +144,10 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 - 快捷键链路:`main.rs` 的 `KeyBinding` → `lib.rs` 的 `actions!` → `main_view` 根节点 `on_action`.根节点的 `on_action` 是 **capture** 语义,否则 `InputState` 会在冒泡阶段吞掉 `Ctrl+F/H/G`.
 - **查找/替换/跳转住在网格上方的条里，不是弹窗**（`Panel::{Find,Replace,Goto}` 走 `Panel::is_strip()`，只有编码还是对话框）。原因：模态盖住的正是被搜索的行，且焦点陷阱让网格不可用。条内交互：
   - 输入即搜（`Change` 订阅 → `search_visible`，只扫已加载窗口）
-  - `Enter` / `Shift+Enter` = `step_match` 下一个/上一个，循环；结果行点击用 `reveal_line`（不关条），只有「跳转」按钮式的 `goto_line_number` 才关
+  - `↑` / `↓` = `step_match` 上一个/下一个，循环;结果行点击用 `reveal_line`（不关条），只有「跳转」按钮式的 `goto_line_number` 才关;点结果行的同时把 `current_match` 指到那一行，网格与结果面板因此永远报同一个"当前命中"
+  - **当前命中必须与其它命中长得不一样**：网格里 `matches[current_match]` 的那一段画实心 `warning` 底 + `warning_foreground` 字，其余命中仍是 `theme::match_wash` 的淡底;对应行在结果面板里带 `match_line_wash`。`current_hit()` 返回 `(行号, 行内字节区间)`，网格拿它跟 `Matcher::ranges` 重算出来的区间逐字比对——**换单位（字符而非字节）会让所有命中看起来一样，而测试不点界面就发现不了**，`views::tests::the_current_hit_is_the_range_the_grid_highlights` 用行首多字节字符钉住这件事
+  - `↑` / `↓` 与 `Esc` 一样在条的容器上用 `on_key_down` 先截（输入框把 `up`/`down` 绑给了 `MoveUp`/`MoveDown`）;带修饰键的箭头（`Shift+↑` 等）与「跳转」面板不截
+  - `Enter` 在查询框里只重跑"搜当前窗口"（`app.rs` 的 `_enter_query`），**不**收起条也**不**走命中——改一个字符就要再按一次 Enter，收起条等于每次都得重开 `Ctrl+F`；收起只有 `Esc` 与 × ;两个 flag 开关（`Aa` / `.*`）是组件的 `Toggle`（受控 `checked(true/false)`），因此它们的 tooltip 和按钮一样由托管 tooltip 定位在触发元素正上方;裸 `div().tooltip(..)` 是 GPUI 原生 tooltip，跟着鼠标走，别用
   - `Esc` 必须在条的容器上用 `on_key_down` 先行拦截（`cx.stop_propagation()` + `close_panel`）——输入框自己的 `escape` 绑定（`Input` context）比作用域绑定优先级高，`KeyBinding::new(.., Some("PeekFind"))` 抢不过它，别再走那条路
   - 收起条时 `close_panel` 把焦点还给 `self.focus_handle`，否则下一次 `Ctrl+F` 落空
 - ⚠️ **Action 名不等于行为**:`CloseTab` 实际执行的是 `close_panel`(`Ctrl+W`、`Ctrl+F4`、`Esc` 都只关面板).**关标签页只有标签上的 × 按钮**(`close_tab`).README 的「关闭 Ctrl+W」是历史文案.

@@ -201,12 +201,13 @@ impl PeekApp {
       SelectState::new(SearchableVec::new(encoding_options()), None, window, cx)
     });
 
-    // Enter in the query searches the visible window — the fast path, the one
-    // the original bound to `Enter`.
-    let enter_query = cx.subscribe_in(&query, window, |this, _, event: &InputEvent, window, cx| {
+    // Enter in the query commits the search of the visible window — the fast
+    // path. It deliberately leaves the strip open: refining a pattern is a
+    // sequence of Enter presses, and closing the bar after each one turns every
+    // refinement into a fresh `Ctrl+F`.
+    let enter_query = cx.subscribe_in(&query, window, |this, _, event: &InputEvent, _window, cx| {
       if matches!(event, InputEvent::PressEnter { .. }) {
         this.search_visible(cx);
-        this.close_panel(window, cx);
       }
     });
     let enter_replace =
