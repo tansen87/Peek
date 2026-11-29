@@ -123,15 +123,18 @@ impl PeekApp {
           .px_3()
           .gap_2()
           .items_center()
+          // Which of the two rows this is, one click away. The toolbar opens the
+          // strip in a mode; this is how to change your mind without leaving it.
+          .child(self.mode_button(cx))
           .child(
-        // The id exists for tests: clicking here must hand the caret back to
-        // the field, whatever the click did elsewhere in between.
-        div()
-          .id("query-field")
-          .test_support()
-          .w(px(FIELD_WIDTH))
-          .child(Input::new(&self.query).small().w_full()),
-      )
+            // The id exists for tests: clicking here must hand the caret back
+            // to the field, whatever the click did elsewhere in between.
+            div()
+              .id("query-field")
+              .test_support()
+              .w(px(FIELD_WIDTH))
+              .child(Input::new(&self.query).small().w_full()),
+          )
           .child(
             Label::new(count)
               .text_xs()
@@ -159,21 +162,31 @@ impl PeekApp {
           .child(self.toggle("peek-case", "Aa", "区分大小写", self.case_sensitive, cx))
           .child(self.toggle("peek-regex", ".*", "正则表达式", self.use_regex, cx))
           .child(div().flex_1())
-          .child(
-            Button::new("find-whole-file")
-              .ghost()
-              .xsmall()
-              .label("全文件")
-              .tooltip("在整个文件里查找")
-              .disabled(!self.has_document())
-              .on_click(cx.listener(|this, _, window, cx| {
-                this.search_whole_file(window, cx)
-              })),
-          )
           .child(self.close_button(cx))
           .into_any_element()
       }
     }
+  }
+
+  /// Find ⇄ replace: the arrow points at the row the strip is in — right while
+  /// the replace row is tucked away, down while it is open.
+  ///
+  /// The width is fixed, not the icon button's natural one: the replace row
+  /// opens a matching spacer so the two fields start on the same pixel.
+  fn mode_button(&self, cx: &mut Context<Self>) -> AnyElement {
+    let replace = self.panel == Panel::Replace;
+
+    Button::new("find-mode")
+      .ghost()
+      .xsmall()
+      .w(px(24.))
+      .icon(if replace { IconName::ChevronDown } else { IconName::ChevronRight })
+      .tooltip(if replace { "切换到查找" } else { "切换到替换" })
+      .on_click(cx.listener(move |this, _, window, cx| {
+        let target = if replace { Panel::Find } else { Panel::Replace };
+        this.toggle_panel(target, window, cx)
+      }))
+      .into_any_element()
   }
 
   fn replace_row(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -184,13 +197,15 @@ impl PeekApp {
       .px_3()
       .gap_2()
       .items_center()
+      // The width of the mode button above, so the two fields line up.
+      .child(div().w(px(24.)))
       .child(
         div()
           .w(px(FIELD_WIDTH))
           .child(Input::new(&self.replacement).small().w_full()),
       )
       .child(
-        Label::new("写回磁盘，先备份 .bak; 正则可用 $1 引用分组")
+        Label::new("写回磁盘, 先备份 .bak; 正则可用 $1 引用分组")
           .text_xs()
           .text_color(muted),
       )
@@ -241,24 +256,29 @@ impl PeekApp {
       .when(!active, |this| this.text_color(muted))
       .tooltip(tooltip)
       .label(glyph)
-      .on_click(move |next, _, cx| {
+      .on_click(move |next, window, cx| {
         if let Some(this) = weak.upgrade() {
-          this.update(cx, |this, cx| this.set_flag(id, *next, cx));
+          this.update(cx, |this, cx| this.set_flag(id, *next, window, cx));
         }
       })
       .into_any_element()
   }
 
-  fn set_flag(&mut self, id: &'static str, on: bool, cx: &mut Context<Self>) {
+  fn set_flag(
+    &mut self,
+    id: &'static str,
+    on: bool,
+    window: &mut Window,
+    cx: &mut Context<Self>,
+  ) {
     match id {
       "peek-case" => self.case_sensitive = on,
       "peek-regex" => self.use_regex = on,
       _ => return,
     }
-    // A flag changes what counts as a hit, so the hits have to be recounted;
-    // leaving the old set on screen would show matches the pattern no longer
-    // makes.
-    self.search_visible(cx);
+    // A flag changes what counts as a hit, so the file has to be scanned again;
+    // leaving the old set on screen would show hits the pattern no longer makes.
+    self.search_whole_file(window, cx);
   }
 
   fn close_button(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -266,7 +286,7 @@ impl PeekApp {
       .ghost()
       .xsmall()
       .icon(IconName::Close)
-      .tooltip("关闭  Esc")
+      .tooltip("关闭")
       .on_click(cx.listener(|this, _, window, cx| this.close_panel(window, cx)))
       .into_any_element()
   }

@@ -2,17 +2,15 @@
 //!
 //! The React build matched the visible window in JS with a fresh `RegExp` per
 //! call and searched the whole file through a command that blocked the
-//! WebView's IPC thread. Both paths now run off the same `SearchEngine`: a
-//! window match is a scan of the loaded strings, a file search is the
-//! multithreaded engine in `background_spawn`.
+//! WebView's IPC thread. Both paths now run off the same `SearchEngine`: there
+//! is one search, the whole file, and it runs in `background_spawn`.
 
 use std::ops::Range;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 
-use crate::app::{Panel, PeekApp, SearchScope};
-use crate::session::SearchMatch;
+use crate::app::{Panel, PeekApp};
 use crate::text_ops;
 
 impl PeekApp {
@@ -112,65 +110,36 @@ impl PeekApp {
     }
   }
 
-  /// Match only what is on screen. Cheap enough to run inline; the window is
-  /// at most 1000 lines.
-  pub fn search_visible(&mut self, cx: &mut Context<Self>) {
-    let query = self.query.read(cx).value().to_string();
-    if query.is_empty() {
-      self.matches.clear();
-      self.total_matches = 0;
-      self.scope = SearchScope::Visible;
-      cx.notify();
-      return;
-    }
-
-    let matcher = match Matcher::new(&query, self.use_regex, self.case_sensitive) {
-      Ok(matcher) => matcher,
-      Err(e) => {
-        self.status = format!("查找失败: {e}").into();
-        cx.notify();
-        return;
-      }
-    };
-
-    let mut matches = Vec::new();
-    for (ix, line) in self.lines.iter().enumerate() {
-      for Range { start, end } in matcher.ranges(line) {
-        matches.push(SearchMatch {
-          line_number: self.window_start + ix + 1,
-          line_content: line.clone(),
-          match_start: start,
-          match_length: end - start,
-          byte_offset: 0,
-        });
-      }
-    }
-
-    self.total_matches = matches.len();
-    self.matches = matches;
-    self.current_match = 0;
-    self.scope = SearchScope::Visible;
-    self.status = match self.total_matches {
-      0 => "当前窗口没有匹配".into(),
-      n => format!("{n} 处匹配 · 当前窗口").into(),
-    };
-    self.focus_first_match(cx);
-    cx.notify();
-  }
-
   /// Count and page through the whole file with the multithreaded engine.
+  ///
+  /// This is the only search there is. Matching just the loaded window was a
+  /// second, cheaper path with its own hit counts and its own list, and the two
+  /// disagreed the moment the reader scrolled; the engine is what makes a file
+  /// of a gigabyte searchable at all, so it is used unconditionally.
+  ///
+  /// One scan at a time: the session store is moved into the running scan, and
+  /// the grid cannot load either while it is out. A query change that arrives
+  /// meanwhile therefore only returns here; the completion compares the pattern
+  /// and the flags it ran with against the ones on screen and runs again, so the
+  /// latest pattern always wins and the last scan is the one that sticks.
   pub fn search_whole_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     let Some(path) = self.active_path().map(|p| p.to_path_buf()) else {
       return;
     };
     let query = self.query.read(cx).value().to_string();
     if query.is_empty() {
+      self.clear_search(cx);
+      return;
+    }
+    if self.searching {
       return;
     }
 
     let mut sessions = std::mem::take(&mut self.sessions);
     let case_sensitive = self.case_sensitive;
     let use_regex = self.use_regex;
+    let scanned = query.clone();
+    self.searching = true;
     self.busy = true;
     cx.notify();
 
@@ -191,18 +160,26 @@ impl PeekApp {
         .await;
 
       this
-        .update_in(cx, |this, _, cx| {
+        .update_in(cx, move |this, window, cx| {
           this.sessions = outcome.0;
+          this.searching = false;
           this.busy = false;
+          let pattern = this.query.read(cx).value().to_string();
+          let moved_on =
+            pattern != scanned || this.case_sensitive != case_sensitive || this.use_regex != use_regex;
+          if moved_on {
+            this.search_whole_file(window, cx);
+            cx.notify();
+            return;
+          }
           match outcome.1 {
             Ok((total, matches)) => {
               this.total_matches = total;
               this.matches = matches;
               this.current_match = 0;
-              this.scope = SearchScope::WholeFile;
               this.status = match total {
                 0 => "整个文件没有匹配".into(),
-                n => format!("{n} 处匹配 · 整个文件").into(),
+                n => format!("{n} 处匹配").into(),
               };
               this.focus_first_match(cx);
             }
@@ -215,8 +192,55 @@ impl PeekApp {
     .detach();
   }
 
-  /// A window match is useless if the hit is off screen, so the first hit is
-  /// always brought into view.
+  /// `search_whole_file` without the executor: same engine call, applied inline.
+  ///
+  /// A test that only cares about hit counts and ranges should not have to own a
+  /// scheduler; production never calls this.
+  #[doc(hidden)]
+  pub fn search_whole_file_blocking(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
+    let Some(path) = self.active_path().map(|p| p.to_path_buf()) else {
+      return Ok(());
+    };
+    let query = self.query.read(cx).value().to_string();
+    if query.is_empty() {
+      self.clear_search(cx);
+      return Ok(());
+    }
+
+    let mut sessions = std::mem::take(&mut self.sessions);
+    let result = text_ops::search_file(
+      &mut sessions,
+      &path,
+      &query,
+      self.case_sensitive,
+      self.use_regex,
+      1,
+      crate::session::MAX_LINES_PER_REQUEST,
+    );
+    self.sessions = sessions;
+
+    match result {
+      Ok((total, matches)) => {
+        self.total_matches = total;
+        self.matches = matches;
+        self.current_match = 0;
+        self.status = match total {
+          0 => "整个文件没有匹配".into(),
+          n => format!("{n} 处匹配").into(),
+        };
+        self.focus_first_match(cx);
+        cx.notify();
+        Ok(())
+      }
+      Err(e) => {
+        self.status = format!("查找失败: {e}").into();
+        cx.notify();
+        Err(e)
+      }
+    }
+  }
+
+  /// A hit is useless if it is off screen, so the first one is brought into view.
   fn focus_first_match(&mut self, _cx: &mut Context<Self>) {
     if let Some(first) = self.matches.first() {
       if first.line_number < 2 {

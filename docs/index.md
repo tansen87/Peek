@@ -110,12 +110,13 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 | `list_len()` | `max(line_count, window_start + lines.len())`,即网格行数 |
 | `window_reaches_end()` | `window_start + lines.len() + 1 >= list_len()`,即"已到文末";那个 `+1` 见 §6 |
 | `busy` | 有后台读/搜/替在飞;为 `true` 时 `ensure_range` 直接返回,不叠加请求 |
+| `searching` | 整文件扫描正在飞(`sessions` 已被 `mem::take` 进扫描);期间的新查询只记不查,由完成回调按「查询 + 两个 flag」比对后重跑。**不要**用 `busy` 兼任这个守卫:它还被开文件/换编码占用 |
 | `sessions` | `SessionStore`,按 `PathBuf` 缓存 mmap 与行索引;换编码/替换后必须 `reopen` |
 | `scroll` | `UniformListScrollHandle`(列表自绘滚动) |
 | `panel` | `Panel::{None, Find, Replace, Goto, Encoding}`,取代旧版的 5 个布尔 |
 | `pending_panel`, `pending_file_dialog`, `pending_path` | 只有 `&mut App` 没有 `Window` 时的请求,在**下一帧的 `main_view` 开头**消费 |
 | `focus_handle` | 根节点必须有;否则窗口里只剩输入框时 `Ctrl+F` 之类进不了视图 |
-| `_enter_*`, `_encoding_pick` | 订阅,持有到 app 生命周期;删了会话框就不响应回车 |
+| `_enter_*`, `_change_query`, `_encoding_pick` | 订阅,持有到 app 生命周期;删了会话框就不响应回车/输入 |
 | (不在 PeekApp 里) | 网格与结果面板的分割高度归 `ResizablePanelGroup` 的元素状态,按 `peek-split` 这个 id 存;命中数从 0 变正时面板数变化,高度会回到默认 |
 
 一次取窗上限:`MAX_LINES_PER_REQUEST = 1000`(`session.rs`).
@@ -143,11 +144,12 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 - 面板数据用 `PanelContext` **按值传递**.持有 `&mut PeekApp` 时**不要** `entity.read(cx)` 同一个 app,会触发 GPUI 的 double-borrow panic.
 - 快捷键链路:`main.rs` 的 `KeyBinding` → `lib.rs` 的 `actions!` → `main_view` 根节点 `on_action`.根节点的 `on_action` 是 **capture** 语义,否则 `InputState` 会在冒泡阶段吞掉 `Ctrl+F/H/G`.
 - **查找/替换/跳转住在网格上方的条里，不是弹窗**（`Panel::{Find,Replace,Goto}` 走 `Panel::is_strip()`，只有编码还是对话框）。原因：模态盖住的正是被搜索的行，且焦点陷阱让网格不可用。条内交互：
-  - 输入即搜（`Change` 订阅 → `search_visible`，只扫已加载窗口）
+  - 输入即搜，**搜的就是整个文件**（`Change` 订阅 → `search_whole_file`）。没有「当前窗口」这种范围：曾经有两条搜索路径，命中数和结果列表一滚动就对不上，而 `SearchEngine` 本来就是 GB 文件能搜的前提。同一时刻只跑一个扫描（`searching`），扫描期间的新改动由完成回调处理——它拿「查询 + `case_sensitive` + `use_regex`」跟启动时比对，变过就按最新的一次重跑，所以最后一个 pattern 一定赢
+  - 查找/替换是同一个条的两行，字段左边的 `find-mode` 按钮切换（图标即去向：`Replace` 表示去替换、`Search` 表示回查找）;工具栏的 `Ctrl+F`/`Ctrl+H` 只是从外面选模式。原来的「全文件」按钮已删——唯一的搜索就是全文件
   - `↑` / `↓` = `step_match` 上一个/下一个，循环;结果行点击用 `reveal_line`（不关条），只有「跳转」按钮式的 `goto_line_number` 才关;点结果行的同时把 `current_match` 指到那一行，网格与结果面板因此永远报同一个"当前命中"
   - **当前命中必须与其它命中长得不一样**：网格里 `matches[current_match]` 的那一段画实心 `warning` 底 + `warning_foreground` 字，其余命中仍是 `theme::match_wash` 的淡底;对应行在结果面板里带 `match_line_wash`。`current_hit()` 返回 `(行号, 行内字节区间)`，网格拿它跟 `Matcher::ranges` 重算出来的区间逐字比对——**换单位（字符而非字节）会让所有命中看起来一样，而测试不点界面就发现不了**，`views::tests::the_current_hit_is_the_range_the_grid_highlights` 用行首多字节字符钉住这件事
   - `↑` / `↓` 与 `Esc` 一样在条的容器上用 `on_key_down` 先截（输入框把 `up`/`down` 绑给了 `MoveUp`/`MoveDown`）;带修饰键的箭头（`Shift+↑` 等）与「跳转」面板不截
-  - `Enter` 在查询框里只重跑"搜当前窗口"（`app.rs` 的 `_enter_query`），**不**收起条也**不**走命中——改一个字符就要再按一次 Enter，收起条等于每次都得重开 `Ctrl+F`；收起只有 `Esc` 与 × ;两个 flag 开关（`Aa` / `.*`）是组件的 `Toggle`（受控 `checked(true/false)`），因此它们的 tooltip 和按钮一样由托管 tooltip 定位在触发元素正上方;裸 `div().tooltip(..)` 是 GPUI 原生 tooltip，跟着鼠标走，别用
+  - `Enter` 在查询框里重跑整文件搜索（与输入时的那次扫描合流），**不**收起条也**不**走命中——改一个字符就要再按一次 Enter，收起条等于每次都得重开 `Ctrl+F`;收起只有 `Esc` 与 × ;两个 flag 开关（`Aa` / `.*`）是组件的 `Toggle`（受控 `checked(true/false)`），点击后同样触发整文件重搜，它们的 tooltip 和按钮一样由托管 tooltip 定位在触发元素正上方;裸 `div().tooltip(..)` 是 GPUI 原生 tooltip，跟着鼠标走，别用
   - `Esc` 必须在条的容器上用 `on_key_down` 先行拦截（`cx.stop_propagation()` + `close_panel`）——输入框自己的 `escape` 绑定（`Input` context）比作用域绑定优先级高，`KeyBinding::new(.., Some("PeekFind"))` 抢不过它，别再走那条路
   - 收起条时 `close_panel` 把焦点还给 `self.focus_handle`，否则下一次 `Ctrl+F` 落空
 - ⚠️ **Action 名不等于行为**:`CloseTab` 实际执行的是 `close_panel`(`Ctrl+W`、`Ctrl+F4`、`Esc` 都只关面板).**关标签页只有标签上的 × 按钮**(`close_tab`).README 的「关闭 Ctrl+W」是历史文案.
@@ -241,7 +243,8 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 - 主题选择、最近打开列表**不持久化**;每次启动固定浅色(`main.rs` 里 `install(cx, ThemeMode::Light)`),`Ctrl+T` 可切到深色但重启会回到浅色.
 - 全局快捷键未重新实现(旧 Tauri 插件装了但前端从未注册,等于零成本丢弃).
 - 「关标签页」没有键盘路径(§7 的 `CloseTab` 命名坑).
-- **替换只有「全部替换」**(`replace_text` 固定 `replace_all = true`),所以替换对话框里没有「当前窗口 / 整个文件」——范围对"整文件重写"没有意义;`use_regex` 与「区分大小写」都真正生效.
+- **查找只有整文件一种范围**,所以查找行里没有「当前窗口 / 整个文件」的选择,也没有单独的「全文件」按钮;代价是输入时每次都扫整个文件(一次一个,见 §5 的 `searching`),GB 文件里打字会有可感知的等待.
+- **替换只有「全部替换」**(`replace_text` 固定 `replace_all = true`),所以替换行里同样没有范围选择;`use_regex` 与「区分大小写」都真正生效.
 - **替换是逐行匹配的**:`perform_streaming_replace` 用 `reader.lines()`,正则**不能跨行**(与搜索的命中单位一致).替换串在正则模式下支持 `$1` / `${name}` 引用分组,字面模式不动 `$`.正则写错时错误从 `InvalidInput` 冒到状态栏「替换失败: …」.计数是"被改动的行数",不是命中次数.
 - 横向滚动会带着行号列一起左移(`uniform_list` 只有一个滚动面,行号是行的一部分).要固定行号列得拆成两条列表共用一个滚动句柄,尚未做.
 - `docs/` 下两份迁移方案描述的是已删除的旧栈,不能当作现状依据.

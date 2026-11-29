@@ -282,20 +282,23 @@ fn the_strip_flags_toggle_and_recount(cx: &mut TestAppContext) {
   });
 
   // Typing searches as you go: real keystrokes emit `Change`, which the
-  // subscription turns into a window scan. (`set_value` is programmatic and
+  // subscription turns into a file scan. (`set_value` is programmatic and
   // emits no events, so the scan is run by hand here.)
   app.update_in(&mut cx, |app, window, cx| {
     app.query.update(cx, |state, cx| state.set_value("needle", window, cx));
-    app.search_visible(cx);
+    app.search_whole_file_blocking(cx).ok();
   });
   app.update(&mut cx, |app, _| {
-    assert_eq!(app.total_matches, 3, "the window scan ran without a button");
+    assert_eq!(app.total_matches, 3, "the scan ran without a button");
   });
 
   cx.update(|window, cx| {
     let _ = window.draw(cx);
   });
   cx.update(|window, cx| window.click("peek-case", cx));
+  // The flag flips a lot of state: the recount goes through the engine on a
+  // background thread, so the result arrives a tick or two later.
+  settle(&app, &mut cx, |app| !app.busy);
   app.update(&mut cx, |app, _| {
     assert!(app.case_sensitive, "the toggle flips the flag");
     assert_eq!(app.total_matches, 2, "and the hits are recounted: 2 of 3 lines are lowercase");
@@ -305,6 +308,7 @@ fn the_strip_flags_toggle_and_recount(cx: &mut TestAppContext) {
     let _ = window.draw(cx);
   });
   cx.update(|window, cx| window.click("peek-case", cx));
+  settle(&app, &mut cx, |app| !app.busy);
   app.update(&mut cx, |app, _| {
     assert!(!app.case_sensitive, "a second click clears it");
     assert_eq!(app.total_matches, 3, "and the hits come back");
@@ -314,6 +318,7 @@ fn the_strip_flags_toggle_and_recount(cx: &mut TestAppContext) {
     let _ = window.draw(cx);
   });
   cx.update(|window, cx| window.click("peek-regex", cx));
+  settle(&app, &mut cx, |app| !app.busy);
   app.update(&mut cx, |app, _| {
     assert!(app.use_regex, "the pattern toggle is independent");
     assert!(!app.case_sensitive, "and does not drag the other flag with it");
@@ -345,9 +350,9 @@ fn enter_in_the_query_keeps_the_strip_open(cx: &mut TestAppContext) {
     app.query.update(cx, |state, cx| state.set_value("needle", window, cx));
   });
   cx.simulate_keystrokes("enter");
-  cx.update(|window, cx| {
-    let _ = window.draw(cx);
-  });
+  // The scan runs on a background thread; wait for its continuation instead of
+  // trusting a frame to have drained it.
+  settle(&app, &mut cx, |app| !app.busy && app.total_matches == 6);
 
   app.update(&mut cx, |app, _| {
     assert_eq!(app.panel, Panel::Find, "Enter keeps the strip open");
@@ -360,9 +365,6 @@ fn enter_in_the_query_keeps_the_strip_open(cx: &mut TestAppContext) {
   teardown(&mut cx);
 }
 
-/// The arrows, not Enter, walk the hits. Enter in the field is the search
-/// itself (and puts the strip away); Up/Down keep it open and only move the
-/// current hit, which is what the two buttons next to the count do.
 /// The strip has to say which hit it stands on, and the only handle the grid
 /// has is the hit's line plus its byte range: it recomputes the ranges of every
 /// line it paints and marks the one that matches. A range in another unit
@@ -379,7 +381,7 @@ fn the_current_hit_is_the_range_the_grid_highlights(cx: &mut TestAppContext) {
   open(&app, &mut cx, &path);
   app.update_in(&mut cx, |app, window, cx| {
     app.query.update(cx, |state, cx| state.set_value("needle", window, cx));
-    app.search_visible(cx);
+    app.search_whole_file_blocking(cx).ok();
   });
   let matcher = crate::actions::Matcher::new("needle", false, false).unwrap();
 
@@ -402,6 +404,8 @@ fn the_current_hit_is_the_range_the_grid_highlights(cx: &mut TestAppContext) {
   teardown(&mut cx);
 }
 
+/// Up/Down, not Enter, walk the hits: Enter is the search itself, the arrows
+/// only move the current hit and keep the strip where it is.
 #[gpui_kit::test]
 fn arrow_keys_step_through_the_matches(cx: &mut TestAppContext) {
   let dir = temp_dir();
@@ -417,7 +421,7 @@ fn arrow_keys_step_through_the_matches(cx: &mut TestAppContext) {
 
   app.update_in(&mut cx, |app, window, cx| {
     app.query.update(cx, |state, cx| state.set_value("needle", window, cx));
-    app.search_visible(cx);
+    app.search_whole_file_blocking(cx).ok();
   });
   cx.update(|window, cx| {
     let _ = window.draw(cx);
@@ -556,11 +560,14 @@ fn pressing_find_twice_closes_the_panel(cx: &mut TestAppContext) {
   teardown(&mut cx);
 }
 
+/// The one search there is: the whole file, even when the hits are outside the
+/// loaded window. A window-only count was a second, cheaper path whose numbers
+/// disagreed with the file the moment the reader scrolled.
 #[gpui_kit::test]
-fn visible_search_counts_hits_in_the_loaded_window(cx: &mut TestAppContext) {
+fn search_counts_hits_in_the_whole_file(cx: &mut TestAppContext) {
   let dir = temp_dir();
   let path = dir.path().join("hits.txt");
-  sample(&path, 40);
+  sample(&path, 3000);
 
   let (app, mut cx) = boot(cx);
   open(&app, &mut cx, &path);
@@ -570,19 +577,20 @@ fn visible_search_counts_hits_in_the_loaded_window(cx: &mut TestAppContext) {
       .query
       .update(cx, |state, cx| state.set_value("needle", window, cx));
   });
-  app.update(&mut cx, |app, cx| app.search_visible(cx));
+  app.update(&mut cx, |app, cx| app.search_whole_file_blocking(cx).ok());
   app.update(&mut cx, |app, _| {
-    // 40 lines, every fifth carries the needle: hits on lines 1, 6, 11, … 36.
-    assert_eq!(app.total_matches, 8);
-    assert_eq!(app.matches.len(), 8);
+    // 3000 lines, every fifth carries the needle: 600 hits, and the file is far
+    // longer than the 1000-line window the grid holds.
+    assert_eq!(app.total_matches, 600);
     assert_eq!(app.matches[0].line_number, 1);
     assert_eq!(app.matches[1].line_number, 6);
+    assert!(app.lines.len() <= 1000, "the grid still holds one window");
   });
   teardown(&mut cx);
 }
 
 #[gpui_kit::test]
-fn visible_search_respects_case_sensitivity(cx: &mut TestAppContext) {
+fn search_respects_case_sensitivity(cx: &mut TestAppContext) {
   let dir = temp_dir();
   let path = dir.path().join("case.txt");
   std::fs::write(&path, "Needle
@@ -601,13 +609,13 @@ NEEDLE
       .update(cx, |state, cx| state.set_value("needle", window, cx));
     app.case_sensitive = false;
   });
-  app.update(&mut cx, |app, cx| app.search_visible(cx));
+  app.update(&mut cx, |app, cx| app.search_whole_file_blocking(cx).ok());
   app.update(&mut cx, |app, _| {
     assert_eq!(app.total_matches, 3, "case insensitive finds all three")
   });
 
   app.update(&mut cx, |app, _| app.case_sensitive = true);
-  app.update(&mut cx, |app, cx| app.search_visible(cx));
+  app.update(&mut cx, |app, cx| app.search_whole_file_blocking(cx).ok());
   app.update(&mut cx, |app, _| {
     assert_eq!(app.total_matches, 1, "case sensitive finds the lowercase only");
     assert_eq!(app.matches[0].line_number, 2);
@@ -616,7 +624,7 @@ NEEDLE
 }
 
 #[gpui_kit::test]
-fn visible_search_supports_regex(cx: &mut TestAppContext) {
+fn search_supports_regex(cx: &mut TestAppContext) {
   let dir = temp_dir();
   let path = dir.path().join("regex.txt");
   std::fs::write(&path, "id=42\nid=7\nno digits\nid=1000\n").unwrap();
@@ -630,7 +638,7 @@ fn visible_search_supports_regex(cx: &mut TestAppContext) {
       .update(cx, |state, cx| state.set_value(r"id=\d+", window, cx));
     app.use_regex = true;
   });
-  app.update(&mut cx, |app, cx| app.search_visible(cx));
+  app.update(&mut cx, |app, cx| app.search_whole_file_blocking(cx).ok());
   app.update(&mut cx, |app, _| {
     assert_eq!(app.total_matches, 3)
   });
@@ -1071,15 +1079,10 @@ fn every_button_style_has_a_visible_colour(cx: &mut TestAppContext) {
   }
 }
 
-/// "当前窗口 / 整个文件" answer where to search; a replace always rewrites the
-/// whole file (`text_ops::replace_text(.., replace_all = true, ..)`), so the
-/// scope pair has nothing to change in that dialog. The two flags it keeps do
-/// apply: case sensitivity and, since the streaming replace gained a regex
-/// path, patterns.
-/// Replace is a second row of the strip, and only when asked for: `Ctrl+F`
-/// opens find alone, `Ctrl+H` grows the row. The scope pair never appears —
-/// a replace always rewrites the whole file, so "当前窗口 / 整个文件" would be
-/// a choice that changes nothing.
+/// Replace is a second row of the strip, and the button at the left of the
+/// field is what grows it: `Ctrl+F`/`Ctrl+H` choose the mode from outside, this
+/// switches inside without leaving the strip. There is no scope pair — every
+/// search and every replace is the whole file.
 #[gpui_kit::test]
 fn the_strip_grows_a_replace_row_only_when_asked(cx: &mut TestAppContext) {
   let dir = temp_dir();
@@ -1102,20 +1105,37 @@ fn the_strip_grows_a_replace_row_only_when_asked(cx: &mut TestAppContext) {
     cx.update(|window, _| window.try_find("peek-case")).is_some(),
     "the flags live in the find row"
   );
+  assert!(
+    cx.update(|window, _| window.try_find("find-mode")).is_some(),
+    "the find/replace switch sits at the left of the field"
+  );
+  assert!(
+    cx.update(|window, _| window.try_find("find-whole-file")).is_none(),
+    "no scope choice: the only search is the whole file"
+  );
 
-  app.update_in(&mut cx, |app, window, cx| {
-    app.toggle_panel(Panel::Replace, window, cx)
-  });
+  cx.update(|window, cx| window.click("find-mode", cx));
   cx.update(|window, cx| {
     let _ = window.draw(cx);
   });
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.panel, Panel::Replace, "the switch turns find into replace")
+  });
   assert!(
     cx.update(|window, _| window.try_find("replace-all")).is_some(),
-    "Ctrl+H grows the replace row"
+    "and grows the replace row"
   );
+
+  cx.update(|window, cx| window.click("find-mode", cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.panel, Panel::Find, "the same switch goes back")
+  });
   assert!(
-    cx.update(|window, _| window.try_find("find-visible")).is_none(),
-    "and no scope pair: replace always rewrites the whole file"
+    cx.update(|window, _| window.try_find("replace-all")).is_none(),
+    "and takes the replace row with it"
   );
   teardown(&mut cx);
 }
@@ -1131,7 +1151,7 @@ fn the_results_strip_drags_taller(cx: &mut TestAppContext) {
   open(&app, &mut cx, &path);
   app.update_in(&mut cx, |app, window, cx| {
     app.query.update(cx, |state, cx| state.set_value("needle", window, cx));
-    app.search_visible(cx);
+    app.search_whole_file_blocking(cx).ok();
   });
   cx.update(|window, cx| {
     let _ = window.draw(cx);
@@ -1183,7 +1203,7 @@ fn the_divider_only_exists_with_results(cx: &mut TestAppContext) {
 
   app.update_in(&mut cx, |app, window, cx| {
     app.query.update(cx, |state, cx| state.set_value("needle", window, cx));
-    app.search_visible(cx);
+    app.search_whole_file_blocking(cx).ok();
   });
   cx.update(|window, cx| {
     let _ = window.draw(cx);
@@ -1214,7 +1234,7 @@ fn clicking_back_into_the_field_restores_the_caret(cx: &mut TestAppContext) {
   });
   app.update_in(&mut cx, |app, window, cx| {
     app.query.update(cx, |state, cx| state.set_value("err", window, cx));
-    app.search_visible(cx);
+    app.search_whole_file_blocking(cx).ok();
   });
   cx.update(|window, cx| {
     let _ = window.draw(cx);

@@ -20,7 +20,7 @@ use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode, ScrollableElement as
 use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::*;
 
-use crate::app::{Panel, PeekApp, SearchScope};
+use crate::app::{Panel, PeekApp};
 use crate::theme;
 
 /// One row, in pixels. Every height in the grid derives from it, so the gutter
@@ -436,10 +436,6 @@ impl PeekApp {
   fn results_strip(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
     let muted = cx.theme().muted_foreground;
     let mono = cx.theme().mono_font_family.clone();
-    let scope = match self.scope {
-      SearchScope::Visible => "当前窗口",
-      SearchScope::WholeFile => "整个文件",
-    };
     let total = self.total_matches;
     let matches = self.matches.clone();
     let current_match = self.current_match;
@@ -459,7 +455,7 @@ impl PeekApp {
           .gap_2()
           .items_center()
           .child(
-            Label::new(format!("{total} 处匹配 · {scope}"))
+            Label::new(format!("{total} 处匹配"))
               .text_xs()
               .text_color(muted),
           )

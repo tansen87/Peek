@@ -62,15 +62,6 @@ impl Panel {
   }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum SearchScope {
-  /// Only the lines currently loaded in the window.
-  #[default]
-  Visible,
-  /// The whole file, through `SearchEngine`.
-  WholeFile,
-}
-
 #[derive(Clone)]
 pub struct EncodingItem {
   pub label: SharedString,
@@ -140,14 +131,17 @@ pub struct PeekApp {
 
   pub matches: Vec<SearchMatch>,
   pub total_matches: usize,
-  /// Which hit `Enter` is standing on, 0-based. The find bar reads it for
-  /// `3 / 40`, and it is what makes `Enter` step instead of restart.
+  /// Which hit the strip is standing on, 0-based. The find bar reads it for
+  /// `3 / 40`, the grid draws it solid, and `↑`/`↓` move it.
   pub current_match: usize,
-  pub scope: SearchScope,
 
   pub panel: Panel,
   /// True while a background read, search or replace is in flight.
   pub busy: bool,
+  /// True while a whole-file scan holds the session store. A query change that
+  /// arrives meanwhile is picked up by the completion, which re-runs the scan for
+  /// the latest pattern instead of letting two scans race for the same store.
+  pub searching: bool,
   pub status: SharedString,
 
   pub sessions: SessionStore,
@@ -173,6 +167,7 @@ pub struct PeekApp {
   /// Subscriptions that keep the panels in step with their inputs. Held so
   /// they live as long as the app rather than one render.
   _enter_query: Subscription,
+  _change_query: Subscription,
   _enter_replace: Subscription,
   _enter_goto: Subscription,
   _encoding_pick: Subscription,
@@ -194,20 +189,29 @@ impl Panel {
 impl PeekApp {
   pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
     let query = cx.new(|cx| InputState::new(window, cx).placeholder("查找"));
-    let replacement = cx.new(|cx| InputState::new(window, cx).placeholder("替换为"));
+    let replacement = cx.new(|cx| InputState::new(window, cx).placeholder("替换"));
     let goto_line = cx.new(|cx| InputState::new(window, cx).placeholder("行号"));
 
     let encoding_select = cx.new(|cx| {
       SelectState::new(SearchableVec::new(encoding_options()), None, window, cx)
     });
 
-    // Enter in the query commits the search of the visible window — the fast
-    // path. It deliberately leaves the strip open: refining a pattern is a
-    // sequence of Enter presses, and closing the bar after each one turns every
-    // refinement into a fresh `Ctrl+F`.
-    let enter_query = cx.subscribe_in(&query, window, |this, _, event: &InputEvent, _window, cx| {
+    // Typing searches the whole file. The engine is what made a GB file
+    // searchable at all, so there is no cheaper scope to fall back to; the scan
+    // coalesces (`searching`), which keeps a burst of keystrokes to one scan.
+    let change_query =
+      cx.subscribe_in(&query, window, |this, _, event: &InputEvent, window, cx| {
+        if matches!(event, InputEvent::Change) {
+          this.search_whole_file(window, cx);
+        }
+      });
+    // Enter is the explicit commit of what typing already does. It deliberately
+    // leaves the strip open: refining a pattern is a sequence of Enter presses,
+    // and closing the bar after each one turns every refinement into a fresh
+    // `Ctrl+F`.
+    let enter_query = cx.subscribe_in(&query, window, |this, _, event: &InputEvent, window, cx| {
       if matches!(event, InputEvent::PressEnter { .. }) {
-        this.search_visible(cx);
+        this.search_whole_file(window, cx);
       }
     });
     let enter_replace =
@@ -250,9 +254,9 @@ impl PeekApp {
       matches: Vec::new(),
       total_matches: 0,
       current_match: 0,
-      scope: SearchScope::Visible,
       panel: Panel::None,
       busy: false,
+      searching: false,
       status: SharedString::default(),
       sessions: SessionStore::new(),
       scroll: UniformListScrollHandle::new(),
@@ -260,6 +264,7 @@ impl PeekApp {
       pending_panel: None,
       pending_file_dialog: false,
       _enter_query: enter_query,
+      _change_query: change_query,
       _enter_replace: enter_replace,
       _enter_goto: enter_goto,
       _encoding_pick: encoding_pick,
@@ -308,10 +313,8 @@ impl PeekApp {
     let covered = self.window_start..self.window_start + self.lines.len();
     if !covered.contains(&row) {
       let keep_matches = self.matches.clone();
-      let keep_scope = self.scope;
       self.load_window(row.saturating_sub(MAX_LINES_PER_REQUEST / 4), window, cx);
       self.matches = keep_matches;
-      self.scope = keep_scope;
     }
     self.status = format!("第 {target} 行").into();
     cx.notify();
