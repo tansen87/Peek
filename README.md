@@ -1,6 +1,6 @@
 # Peek
 
-Peek 是一款高效的大文件文本查看器,基于Tauri构建,支持快速打开和浏览超大文本文件
+Peek 是一款高效的大文件文本查看器,基于 Rust + GPUI 构建,支持快速打开和浏览超大文本文件
 
 ## 截图
 
@@ -54,3 +54,48 @@ Peek 是一款高效的大文件文本查看器,基于Tauri构建,支持快速�
 - **替换**: `Ctrl + H`
 - **跳转**: `Ctrl + G`
 - **关闭**: `Ctrl + W`
+- **主题**: `Ctrl + T`
+
+## 开发
+
+> 用 AI 改这个仓库前,先让它读 [`docs/index.md`](./docs/index.md):那里有目录地图、状态不变量、引擎契约、踩过的坑和验证清单。
+
+环境:Rust ≥ 1.91(见 `crates/peek-app/Cargo.toml` 的 `rust-version`)。前端已随 Tauri 一起移除,整个应用是一个 GPUI 进程,没有 `pnpm dev` / `tauri dev` 这层壳。
+
+### 运行
+
+```bash
+cargo run -p peek                       # 空窗口
+cargo run -p peek -- "D:\logs\big.log"  # 顺带打开一个文件
+```
+
+首次编译要构建 GPUI 渲染栈(`Cargo.toml` 里那几个 `opt-level = 3` 的包),较慢;之后改代码的增量编译约 10 秒,主要在链接。等价于直接跑 `target/debug/peek.exe`:`dev` profile 不做 LTO、带行号信息,panic 有 backtrace。
+
+### 日志
+
+应用用 `env_logger`,默认过滤级别 `warn`。验证功能是否真的触发时先开日志:
+
+```powershell
+$env:RUST_LOG="debug"; cargo run -p peek   # PowerShell
+```
+
+```bash
+RUST_LOG=debug cargo run -p peek           # Git Bash
+RUST_LOG=peek=debug cargo run -p peek      # 只看本 crate
+```
+
+托盘初始化失败、行加载失败这类问题走 `log::error!`,默认级别下也能看到。
+
+### 两个坑
+
+- **关闭窗口 = 隐藏到托盘,进程不退出**(`QuitMode::Explicit` + `on_window_should_close`)。调试时用托盘的「退出」或终端 `Ctrl+C` 结束,否则 `peek.exe` 被占用,下次 `cargo run` 会在链接阶段报 `LNK1104: 无法打开文件`。
+- 想用调试器看局部变量时:`[profile.dev]` 现在是 `debug = "limited"`(只有行号表,能断点、看不到变量值),临时改成 `debug = 2` 即可。
+
+### 测试
+
+```bash
+cargo test -p peek                        # 全部,含真实窗口/键盘事件/对话框
+cargo test -p peek --lib ensure_range     # 按名字过滤单个用例
+```
+
+视图测试用 `visual_test_context`:`settle()` 给后台读取线程真实时间,`drain()` 是有上限的 tick 循环(出现"每帧重算"的 livelock 会断言失败,不会挂死)。不要用 `run_until_parked()` —— 本应用有持续重绘,它可能永不返回。

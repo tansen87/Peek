@@ -1,0 +1,63 @@
+//! Platform integration: tray, close-to-tray, and the startup file argument.
+
+pub mod tray;
+pub mod window;
+
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::*;
+
+use crate::app::PeekApp;
+
+/// Wire the window's close button to "hide instead of quit", and bring up the
+/// tray. Called once, from the `run` closure, after the window exists.
+pub fn boot(handle: AnyWindowHandle, view: Entity<PeekApp>, cx: &mut App) {
+  // Closing to the tray: return `false` from the should-close hook to keep the
+  // window alive, and hide it through Win32 because GPUI has no `hide()`.
+  let _ = handle.update(cx, |_, window, cx| {
+    window.on_window_should_close(cx, |window, cx| {
+      window::hide_window(window);
+      window.push_notification(
+        Notification::info("Peek 仍在后台运行，可从托盘图标恢复"),
+        cx,
+      );
+      false
+    });
+  });
+
+  // Tray. A failure here must not take the app down: without a tray the window
+  // just behaves like a normal window that quits when closed... except the hook
+  // above hides it, so log and carry on rather than panic.
+  match tray::Tray::new(tray::tray_icon_rgba()) {
+    Ok(tray) => {
+      tray::spawn_menu_poll(handle, tray, cx).detach();
+    }
+    Err(e) => {
+      log::error!("tray icon unavailable: {e}");
+      // Without a tray there is no way back from a hidden window, so let the
+      // close button actually close.
+      let _ = handle.update(cx, |_, window, cx| {
+        window.on_window_should_close(cx, |_, _| true);
+      });
+    }
+  }
+
+  // Start with focus on the view so the very first keystroke has an owner.
+  let focus_handle = view.read(cx).focus_handle.clone();
+  let _ = handle.update(cx, |_, window, cx| {
+    focus_handle.focus(window, cx);
+  });
+
+  // A file passed on the command line opens as soon as the window is up.
+  if let Some(path) = std::env::args().nth(1).map(|arg| crate::text_ops::resolve_path(&arg)) {
+    let _ = view.update(cx, |app, cx| {
+      app.pending_path = Some(path);
+      cx.notify();
+    });
+  }
+}
+
+/// Consume the startup path, if any, once the view is rendered.
+pub fn take_pending_path(view: &Entity<PeekApp>, cx: &mut App) -> Option<std::path::PathBuf> {
+  view.update(cx, |app, _| app.pending_path.take())
+}

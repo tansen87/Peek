@@ -1,0 +1,46 @@
+[package]
+name = "peek"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+description = "Peek - a fast large-text viewer"
+license = "MIT"
+default-run = "peek"
+
+[lib]
+name = "peek"
+path = "src/lib.rs"
+
+[[bin]]
+name = "peek"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "0.11"
+anyhow = { workspace = true }
+encoding_rs = { workspace = true }
+encoding_rs_io = "0.1.7"
+log = "0.4"
+png = "0.17"
+regex = { workspace = true }
+env_logger = "0.11"
+large-text-core = { path = "../large-text-core" }
+
+# `libappindicator` (the default) links `gtk-3` on Linux. Windows and macOS
+# need no Linux backend, so it stays off; a Linux build must add either the
+# `ksni` feature here or the `libappindicator` backend.
+tray-icon = { version = "0.27", default-features = false }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+gpui-kit = { version = "0.11", features = ["test-support"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+] }
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+raw-window-handle = "0.6"

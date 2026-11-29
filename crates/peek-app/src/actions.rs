@@ -1,0 +1,476 @@
+//! Find, replace and go-to-line.
+//!
+//! The React build matched the visible window in JS with a fresh `RegExp` per
+//! call and searched the whole file through a command that blocked the
+//! WebView's IPC thread. Both paths now run off the same `SearchEngine`: a
+//! window match is a scan of the loaded strings, a file search is the
+//! multithreaded engine in `background_spawn`.
+
+use std::ops::Range;
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::*;
+
+use crate::app::{Panel, PeekApp, SearchScope};
+use crate::session::SearchMatch;
+use crate::text_ops;
+
+impl PeekApp {
+  /// Open or toggle a panel from a shortcut that has no `Window`.
+  ///
+  /// Global action listeners run with `&mut App` only. This records the intent
+  /// and asks for a frame; the view opens the dialog on its next render, where
+  /// a `Window` is available.
+  pub fn request_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
+    self.pending_panel = Some(panel);
+    cx.notify();
+  }
+
+  /// Ask for the file picker on the next render.
+  pub fn pick_file_dialog(&mut self, cx: &mut Context<Self>) {
+    self.pending_file_dialog = true;
+    cx.notify();
+  }
+
+  /// Show a panel.
+  ///
+  /// Panels are modal dialogs from `gpui_component`, so they bring their own
+  /// scrim, focus trap and Esc handling; the shell only records which one it
+  /// asked for.
+  pub fn open_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+    self.panel = panel;
+    if panel == Panel::Encoding {
+      self.preselect_encoding(window, cx);
+    }
+    // Hand the dialog what it needs as values. Reading the entity back inside
+    // `find_panel::open` would double-borrow this very `&mut self`.
+    let data = crate::views::find_panel::PanelContext {
+      query: self.query.clone(),
+      replacement: self.replacement.clone(),
+      goto: self.goto_line.clone(),
+      encoding_select: self.encoding_select.clone(),
+      case_sensitive: self.case_sensitive,
+      use_regex: self.use_regex,
+    };
+    let weak = cx.entity().downgrade();
+    crate::views::find_panel::open(panel, weak, data, window, cx);
+    cx.notify();
+  }
+
+  pub fn close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    if self.panel == Panel::None {
+      return;
+    }
+    self.panel = Panel::None;
+    window.close_all_dialogs(cx);
+    cx.notify();
+  }
+
+  /// Point the encoding picker at the encoding the file is currently read with.
+  ///
+  /// Without this the picker opens on its placeholder, which reads as "no
+  /// encoding chosen" for a file that already has one.
+  fn preselect_encoding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    let Some(current) = self.active_tab().map(|t| t.encoding.clone()) else {
+      return;
+    };
+    let index = crate::app::encoding_options()
+      .iter()
+      .position(|item| item.value == current);
+    if let Some(row) = index {
+      self.encoding_select.update(cx, |select, cx| {
+        select.set_selected_index(Some(gpui_kit::component::IndexPath::new(row)), window, cx);
+      });
+    }
+  }
+
+  /// Ctrl+F on the panel that is already open closes it, the way a toggle
+  /// should behave.
+  ///
+  /// The active dialog, not `self.panel`, decides: Esc dismisses a dialog
+  /// without routing through this view, so a remembered panel could otherwise
+  /// claim something is open that is already gone.
+  pub fn toggle_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+    if self.panel == panel {
+      self.close_panel(window, cx);
+    } else {
+      // Opening a different panel replaces the one on screen rather than
+      // stacking: two modals over a log viewer is always a mistake.
+      self.close_panel(window, cx);
+      self.open_panel(panel, window, cx);
+    }
+  }
+
+  /// Match only what is on screen. Cheap enough to run inline; the window is
+  /// at most 1000 lines.
+  pub fn search_visible(&mut self, cx: &mut Context<Self>) {
+    let query = self.query.read(cx).value().to_string();
+    if query.is_empty() {
+      self.matches.clear();
+      self.total_matches = 0;
+      self.scope = SearchScope::Visible;
+      cx.notify();
+      return;
+    }
+
+    let matcher = match Matcher::new(&query, self.use_regex, self.case_sensitive) {
+      Ok(matcher) => matcher,
+      Err(e) => {
+        self.status = format!("查找失败: {e}").into();
+        cx.notify();
+        return;
+      }
+    };
+
+    let mut matches = Vec::new();
+    for (ix, line) in self.lines.iter().enumerate() {
+      for Range { start, end } in matcher.ranges(line) {
+        matches.push(SearchMatch {
+          line_number: self.window_start + ix + 1,
+          line_content: line.clone(),
+          match_start: start,
+          match_length: end - start,
+          byte_offset: 0,
+        });
+      }
+    }
+
+    self.total_matches = matches.len();
+    self.matches = matches;
+    self.scope = SearchScope::Visible;
+    self.status = match self.total_matches {
+      0 => "当前窗口没有匹配".into(),
+      n => format!("{n} 处匹配 · 当前窗口").into(),
+    };
+    self.focus_first_match(cx);
+    cx.notify();
+  }
+
+  /// Count and page through the whole file with the multithreaded engine.
+  pub fn search_whole_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    let Some(path) = self.active_path().map(|p| p.to_path_buf()) else {
+      return;
+    };
+    let query = self.query.read(cx).value().to_string();
+    if query.is_empty() {
+      return;
+    }
+
+    let mut sessions = std::mem::take(&mut self.sessions);
+    let case_sensitive = self.case_sensitive;
+    let use_regex = self.use_regex;
+    self.busy = true;
+    cx.notify();
+
+    cx.spawn_in(window, async move |this, cx| {
+      let outcome = cx
+        .background_spawn(async move {
+          let result = text_ops::search_file(
+            &mut sessions,
+            &path,
+            &query,
+            case_sensitive,
+            use_regex,
+            1,
+            crate::session::MAX_LINES_PER_REQUEST,
+          );
+          (sessions, result)
+        })
+        .await;
+
+      this
+        .update_in(cx, |this, _, cx| {
+          this.sessions = outcome.0;
+          this.busy = false;
+          match outcome.1 {
+            Ok((total, matches)) => {
+              this.total_matches = total;
+              this.matches = matches;
+              this.scope = SearchScope::WholeFile;
+              this.status = match total {
+                0 => "整个文件没有匹配".into(),
+                n => format!("{n} 处匹配 · 整个文件").into(),
+              };
+              this.focus_first_match(cx);
+            }
+            Err(e) => this.status = format!("查找失败: {e}").into(),
+          }
+          cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+  }
+
+  /// A window match is useless if the hit is off screen, so the first hit is
+  /// always brought into view.
+  fn focus_first_match(&mut self, _cx: &mut Context<Self>) {
+    if let Some(first) = self.matches.first() {
+      if first.line_number < 2 {
+        return;
+      }
+      let row = first.line_number - 1;
+      self.scroll.scroll_to_item(row, ScrollStrategy::Center);
+    }
+  }
+
+  pub fn clear_search(&mut self, cx: &mut Context<Self>) {
+    self.matches.clear();
+    self.total_matches = 0;
+    self.status = SharedString::default();
+    cx.notify();
+  }
+
+  pub fn goto_line_number(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
+    let Some(total) = self.active_tab().map(|t| t.line_count) else {
+      return;
+    };
+    let target = line.clamp(1, total.max(1));
+    let row = target - 1;
+    self.scroll.scroll_to_item_strict(row, ScrollStrategy::Center);
+    self.panel = Panel::None;
+    window.close_all_dialogs(cx);
+
+    // Only re-read when the row is outside the current window; otherwise the
+    // scroll is enough and no IO happens at all.
+    let covered = self.window_start..self.window_start + self.lines.len();
+    if !covered.contains(&row) {
+      let keep_matches = self.matches.clone();
+      let keep_scope = self.scope;
+      self.load_window(row.saturating_sub(crate::session::MAX_LINES_PER_REQUEST / 4), window, cx);
+      self.matches = keep_matches;
+      self.scope = keep_scope;
+    }
+    self.status = format!("第 {target} 行").into();
+    cx.notify();
+  }
+
+  pub fn apply_encoding(&mut self, encoding: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+    let Some(path) = self.active_path().map(|p| p.to_path_buf()) else {
+      return;
+    };
+    let mut sessions = std::mem::take(&mut self.sessions);
+    let encoding_string = encoding.to_string();
+    self.busy = true;
+    cx.notify();
+
+    cx.spawn_in(window, async move |this, cx| {
+      let loaded = cx
+        .background_spawn(async move {
+          let result = text_ops::open_file(&mut sessions, &path, Some(&encoding_string));
+          (sessions, result)
+        })
+        .await;
+
+      this
+        .update_in(cx, move |this, window, cx| {
+          this.sessions = loaded.0;
+          this.busy = false;
+          match loaded.1 {
+            Ok(info) => {
+              if let Some(ix) = this.active {
+                this.tabs[ix] = crate::app::TabState::from_info(&info);
+              }
+              this.lines.clear();
+              this.matches.clear();
+              this.total_matches = 0;
+              this.window_start = 0;
+              this.panel = Panel::None;
+              window.close_all_dialogs(cx);
+              this.load_window(0, window, cx);
+              this.sync_title(window);
+            }
+            Err(e) => this.status = format!("重新打开失败: {e}").into(),
+          }
+          cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+  }
+
+  /// `replace_matches` without the executor: same steps, run inline.
+  ///
+  /// Kept beside the async version so a test can assert the file on disk and
+  /// the reloaded grid without owning a live scheduler.
+  #[doc(hidden)]
+  pub fn replace_matches_blocking(
+    &mut self,
+    window: &mut Window,
+    cx: &mut Context<Self>,
+  ) -> anyhow::Result<u32> {
+    let path = self
+      .active_path()
+      .map(|p| p.to_path_buf())
+      .ok_or_else(|| anyhow::anyhow!("no active file"))?;
+    let query = self.query.read(cx).value().to_string();
+    let replacement = self.replacement.read(cx).value().to_string();
+    let encoding = self.active_tab().map(|t| t.encoding.to_string());
+
+    let mut sessions = std::mem::take(&mut self.sessions);
+    let replaced = text_ops::replace_text(
+      &mut sessions,
+      &path,
+      &query,
+      &replacement,
+      true,
+      self.case_sensitive,
+      encoding.as_deref(),
+    );
+    let count = match replaced {
+      Ok(count) => count,
+      Err(e) => {
+        self.sessions = sessions;
+        self.busy = false;
+        self.status = format!("替换失败: {e}").into();
+        cx.notify();
+        return Err(e);
+      }
+    };
+    let reopened = text_ops::open_file(&mut sessions, &path, encoding.as_deref());
+    let first = reopened.as_ref().ok().and_then(|info| {
+      text_ops::get_lines(&mut sessions, &info.path, 1, 1 + crate::session::MAX_LINES_PER_REQUEST, None).ok()
+    });
+    self.finish_open(sessions, reopened, first, window, cx);
+    self.matches.clear();
+    self.total_matches = 0;
+    self.panel = Panel::None;
+    window.close_all_dialogs(cx);
+    self.status = format!("已替换 {count} 处").into();
+    cx.notify();
+    Ok(count)
+  }
+
+  /// `apply_encoding` without the executor.
+  #[doc(hidden)]
+  pub fn apply_encoding_blocking(
+    &mut self,
+    encoding: SharedString,
+    window: &mut Window,
+    cx: &mut Context<Self>,
+  ) -> anyhow::Result<()> {
+    let path = self
+      .active_path()
+      .map(|p| p.to_path_buf())
+      .ok_or_else(|| anyhow::anyhow!("no active file"))?;
+    let mut sessions = std::mem::take(&mut self.sessions);
+    let result = text_ops::open_file(&mut sessions, &path, Some(encoding.as_ref()));
+    let first = result.as_ref().ok().and_then(|info| {
+      text_ops::get_lines(&mut sessions, &info.path, 1, 1 + crate::session::MAX_LINES_PER_REQUEST, None).ok()
+    });
+    let ok = result.is_ok();
+    match result {
+      Ok(info) => {
+        self.sessions = sessions;
+        if let Some(ix) = self.active {
+          self.tabs[ix] = crate::app::TabState::from_info(&info);
+        }
+        self.window_start = 0;
+        self.lines = first.unwrap_or_default();
+        self.matches.clear();
+        self.total_matches = 0;
+        self.panel = Panel::None;
+        window.close_all_dialogs(cx);
+        self.sync_title(window);
+      }
+      Err(e) => {
+        self.sessions = sessions;
+        self.status = format!("重新打开失败: {e}").into();
+      }
+    }
+    cx.notify();
+    if ok { Ok(()) } else { anyhow::bail!("reopen failed") }
+  }
+
+  pub fn replace_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    let Some(path) = self.active_path().map(|p| p.to_path_buf()) else {
+      return;
+    };
+    let query = self.query.read(cx).value().to_string();
+    if query.is_empty() {
+      return;
+    }
+    let replacement = self.replacement.read(cx).value().to_string();
+    let case_sensitive = self.case_sensitive;
+    let encoding = self.active_tab().map(|t| t.encoding.to_string());
+
+    let mut sessions = std::mem::take(&mut self.sessions);
+    self.busy = true;
+    cx.notify();
+
+    cx.spawn_in(window, async move |this, cx| {
+      let outcome = cx
+        .background_spawn(async move {
+          let replaced = text_ops::replace_text(
+            &mut sessions,
+            &path,
+            &query,
+            &replacement,
+            true,
+            case_sensitive,
+            encoding.as_deref(),
+          );
+          if replaced.is_err() {
+            return (sessions, replaced.map(|c| (c, None)));
+          }
+          // Reopen so the new bytes get a fresh mapping, as the React flow did.
+          let reopened = text_ops::open_file(&mut sessions, &path, encoding.as_deref());
+          (sessions, replaced.map(|count| (count, reopened.ok())))
+        })
+        .await;
+
+      this
+        .update_in(cx, move |this, window, cx| {
+          this.sessions = outcome.0;
+          this.busy = false;
+          match outcome.1 {
+            Ok((count, info)) => {
+              if let (Some(info), Some(ix)) = (info, this.active) {
+                this.tabs[ix] = crate::app::TabState::from_info(&info);
+              }
+              this.status = format!("已替换 {count} 处").into();
+              this.matches.clear();
+              this.total_matches = 0;
+              this.panel = Panel::None;
+              window.close_all_dialogs(cx);
+              let start = this.window_start;
+              this.load_window(start, window, cx);
+              this.sync_title(window);
+            }
+            Err(e) => this.status = format!("替换失败: {e}").into(),
+          }
+          cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+  }
+}
+
+/// One compiled pattern, used for both the whole-file engine and window scans
+/// so the two can never disagree about what counts as a match.
+pub struct Matcher {
+  regex: regex::Regex,
+}
+
+impl Matcher {
+  pub fn new(query: &str, use_regex: bool, case_sensitive: bool) -> anyhow::Result<Self> {
+    let pattern = match (use_regex, case_sensitive) {
+      (true, true) => query.to_string(),
+      (true, false) => format!("(?i){query}"),
+      (false, true) => regex::escape(query),
+      (false, false) => format!("(?i){}", regex::escape(query)),
+    };
+    Ok(Self {
+      regex: regex::Regex::new(&pattern)?,
+    })
+  }
+
+  pub fn ranges(&self, text: &str) -> Vec<Range<usize>> {
+    self
+      .regex
+      .find_iter(text)
+      .map(|m| m.start()..m.end())
+      .collect()
+  }
+}

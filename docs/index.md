@@ -1,0 +1,216 @@
+# Peek - AI 入口文档
+
+> **这份文档是给 AI 读的,不是给人读的.**
+>
+> 目的:让一个没有上下文的模型在 3 分钟内知道"这是什么、代码在哪、改哪里、哪里会炸",从而少走弯路、少猜.
+>
+> 维护规则:
+> 1. 只写**能被代码或命令验证**的事实.不确定就写"未验证",不要写"应该".
+> 2. 新增/删除模块、改变不变量、修掉一个坑 → 同步改这里,并写上是哪个测试盯着的.
+> 3. 不写教程,不写营销语.读者是模型,它只需要边界条件.
+>
+> 最后同步:2026-11-29(`cargo test -p peek` 40 项全绿时的状态).
+
+---
+
+## 1. 这是什么
+
+Peek 是一个 Windows 桌面大文件文本查看器(GB 级日志),单个 GPUI 原生进程.**不是 Electron、不是 WebView、不是 Tauri**--那个版本已在 2026-11-29 全量删除(`src-tauri/`、React 前端、`package.json` 都进了 git 历史).看到的任何"前端/`pnpm`/`vite`/`tauri.conf.json`"叙述,除 `docs/` 下两份历史迁移方案外,都属过时信息.
+
+- 语言/框架:Rust edition 2024,**gpui-kit 0.11**(内部锁 `gpui-pre 0.3.14`)+ gpui-component 组件
+- `rust-version = 1.91`;工作区 `resolver = "2"`
+- 只有 Windows 实测过.macOS / Linux 有代码分支但**未验证**
+- 无 CI、无 `build.rs`、无安装器、无 `cargo-packager`
+
+---
+
+## 2. 30 秒速查
+
+| 要做的事 | 命令 |
+|---|---|
+| 运行(开发) | `cargo run -p peek` |
+| 带文件启动 | `cargo run -p peek -- "D:\logs\big.log"` |
+| 开日志 | `RUST_LOG=debug cargo run -p peek`(bash)/ `$env:RUST_LOG="debug"`(PowerShell) |
+| 全部测试 | `cargo test -p peek`(40 项,约 0.1s) |
+| 单个测试 | `cargo test -p peek --lib ensure_range` |
+| 增量编译耗时 | 约 10 秒,时间基本花在链接 |
+
+包名是 `peek`,**不是目录名 `peek-app`**:`cargo check -p peek-app` 会报 `did not match any packages`.
+
+---
+
+## 3. 目录地图
+
+```
+Cargo.toml                  workspace 成员 + 全局 profile(只为 GPUI 渲染栈开 opt-level=3)
+Cargo.lock                  已提交
+AGENTS.md                   AI 代理的入口(五条硬约束),指向本文件
+README.md                   用户视角的功能与快捷键;「开发」章节是运行手册
+docs/index.md               本文件
+docs/tauri-to-gpui-migration.md, docs/gpui-migration-plan.md
+                            历史迁移方案,描述的是已删除的旧栈,只能当背景资料
+crates/large-text-core/     纯文件引擎:零 UI、零 GPUI 依赖(edition 2021)
+  src/file_reader.rs          mmap、编码检测(UTF-8/UTF-16/GBK/GB18030/BIG5…)
+  src/line_indexer.rs         增量行索引
+  src/search_engine.rs        多线程搜索
+  src/replacer.rs             流式替换
+  src/encoding_utils.rs       UTF-16 换行判定等
+crates/peek-app/            GPUI 应用(包名 peek,edition 2024)
+  src/main.rs                 进程入口:日志、窗口、键位、托盘
+  src/lib.rs                  模块导出、actions! 声明、Focusable/Render
+  src/app.rs                  PeekApp 全部状态 + 开文件/取窗/标签/标题
+  src/actions.rs              面板开关、搜索、跳转、换编码、替换 + Matcher
+  src/session.rs              FileSession/SessionStore、行边界、流式替换、格式化
+  src/text_ops.rs             原 8 个 tauri command 的纯函数版 + resolve_path
+  src/views/main_view.rs      工具栏、标签条、行网格、结果条、状态栏
+  src/views/find_panel.rs     find / replace / goto / encoding 四个对话框
+  src/views/tests.rs          视图级测试(真实窗口、真实键位)
+  src/theme.rs                唯一色板 + 派生 token + 主题切换
+  src/platform/mod.rs         boot:关闭→托盘、托盘、焦点、启动文件参数
+  src/platform/tray.rs        tray-icon 0.27 + 120ms MenuEvent 轮询
+  src/platform/window.rs      Win32 ShowWindow(SW_HIDE)(GPUI 没有 hide())
+  icons/                      托盘与打包图标;tray.rs 用 include_bytes!("../../icons/32x32.png")
+```
+
+---
+
+## 4. 运行时架构
+
+一个进程、一个线程模型,没有 IPC、没有 `serde` 边界:
+
+```
+键盘/鼠标
+  → Action(main.rs 绑定)或 Button::on_click
+  → PeekApp 的方法(&mut self, window, cx)          ← 只做状态决策,不碰磁盘
+  → cx.spawn_in + cx.background_spawn(async move {   ← 重活:读行/搜索/替换
+        text_ops::get_lines(..) })
+  → this.update_in(cx, |this, window, cx| { 落状态; cx.notify() })
+render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见 range 取行
+```
+
+关键点:**UI 线程永不读磁盘**.`text_ops::*` 是同步阻塞函数,调用方负责把它丢进 `background_spawn`.每个异步路径都有一个 `*_blocking` 同步孪生(`open_path_blocking`、`activate_blocking`、`replace_matches_blocking`、`apply_encoding_blocking`),测试用孪生版直接推进,省掉执行器时序.
+
+---
+
+## 5. 状态模型与不变量
+
+`PeekApp`(`app.rs`)是唯一状态持有者,`Render for PeekApp` 直接委托 `main_view`.
+
+| 字段 | 含义 / 不变量 |
+|---|---|
+| `tabs`, `active` | `active` 是 `tabs` 下标,不是身份;同一路径按 `path` 去重 |
+| `lines`, `window_start` | `lines[0]` 的绝对行号(0-based)是 `window_start`;窗口外 `line_at` 返回 `None`,网格画空串 |
+| `list_len()` | `max(line_count, window_start + lines.len())`,即网格行数 |
+| `window_reaches_end()` | `window_start + lines.len() + 1 >= list_len()`,即"已到文末";那个 `+1` 见 §6 |
+| `busy` | 有后台读/搜/替在飞;为 `true` 时 `ensure_range` 直接返回,不叠加请求 |
+| `sessions` | `SessionStore`,按 `PathBuf` 缓存 mmap 与行索引;换编码/替换后必须 `reopen` |
+| `scroll` | `UniformListScrollHandle`(列表自绘滚动) |
+| `panel` | `Panel::{None, Find, Replace, Goto, Encoding}`,取代旧版的 5 个布尔 |
+| `pending_panel`, `pending_file_dialog`, `pending_path` | 只有 `&mut App` 没有 `Window` 时的请求,在**下一帧的 `main_view` 开头**消费 |
+| `focus_handle` | 根节点必须有;否则窗口里只剩输入框时 `Ctrl+F` 之类进不了视图 |
+| `_enter_*`, `_encoding_pick` | 订阅,持有到 app 生命周期;删了会话框就不响应回车 |
+
+一次取窗上限:`MAX_LINES_PER_REQUEST = 1000`(`session.rs`).
+
+---
+
+## 6. 引擎契约(最容易改错的地方)
+
+- `text_ops::get_lines(start_line, end_line)`:**1-based、左闭右开**、最多 1000 行;越界不报错,补空串.
+- `line_count()` 把**结尾换行之后的位置也算一行**:20 行文本 → 21.而 `get_lines` 在文件末尾没有字节可读,**不会**造出那一行.所以"整文件都在一个窗口里"时 `lines.len()` 合法地比 `line_count` 少 1.
+- 这是**故意的既有契约**,被两处测试钉着:`text_ops::tests::get_lines_*`("only the lines that exist come back")与 `views::tests::opens_a_file_into_the_grid`(断言 `line_count == 41` 但 `lines.len() == 40`).**不要为了"对齐"去给 `get_lines` 补空行**,那会让上述测试和 `list_len()` 语义同时崩.
+- 上面那条不成对的 1 行,正是历史 bug 的源头(§9 坑 2),守卫写在 `ensure_range` 里,不在引擎里.
+
+---
+
+## 7. UI 层约定
+
+- **颜色只能来自 `cx.theme()` 或 `theme::*`**.视图里出现十六进制就是错.色板集中在 `theme.rs`,派生量(`match_wash`、`hairline`、`gutter`)也是函数,便于跟主题一起变.
+- **主题切换必须两次 `Theme::update`**:先 `theme.mode = mode`,再铺 `theme.colors`.gpui-component 在 mode 变化时会 `apply_config` 重载注册主题,**会覆盖 colors**.写在同一个闭包里等于白写(§9 坑 1).
+- **对话框一律走 `window.open_dialog`**(scrim、焦点陷阱、Esc、焦点恢复都由它管),`find_panel.rs` 只画字段.
+- 面板数据用 `PanelContext` **按值传递**.持有 `&mut PeekApp` 时**不要** `entity.read(cx)` 同一个 app,会触发 GPUI 的 double-borrow panic.
+- 快捷键链路:`main.rs` 的 `KeyBinding` → `lib.rs` 的 `actions!` → `main_view` 根节点 `on_action`.根节点的 `on_action` 是 **capture** 语义,否则 `InputState` 会在冒泡阶段吞掉 `Ctrl+F/H/G`.
+- ⚠️ **Action 名不等于行为**:`CloseTab` 实际执行的是 `close_panel`(`Ctrl+W`、`Ctrl+F4`、`Esc` 都只关面板).**关标签页只有标签上的 × 按钮**(`close_tab`).README 的「关闭 Ctrl+W」是历史文案.
+
+---
+
+## 8. 测试约定
+
+- 用 `gpui_kit::open_window` 建窗口,**不要** `TestAppContext::add_window_view`--后者不注册 per-window component state,任何对话框都会 panic("component window state is missing").
+- `settle(app, cx, pred)`:后台读取跑在真实线程上,靠 `tick(false)` + 5ms sleep 给墙钟时间.判断条件不成立超过 10s 直接断言失败.
+- `drain(cx)`:有上限的 tick 循环(300),返回"干过活的 tick 数".**livelock 会断言失败,不会挂死.**
+- **不要用 `VisualTestContext::run_until_parked()`**.本应用有持续重绘,它可能永不返回(历史上把整个套件挂了 14 分钟才被杀).
+- 测试模块**不要** `use gpui_kit::*`:glob 会把 `gpui::test` 带进作用域,shadow `#[test]`,报 "recursion limit reached".逐个名字导入.
+- 测试用 `#[gpui_kit::test]`,参数是 `&mut TestAppContext`;收尾调 `teardown(&mut cx)`(先 `remove_window`,否则进程不退出).
+
+---
+
+## 9. 坑档案(症状 → 根因 → 守卫 → 测试)
+
+**坑 1:深色模式切不动.**
+`theme::install` 只写 `theme.colors` 不写 `theme.mode`;`ThemeMode` 默认 `Light`,于是 `toggle` 每次算出 "Dark"、又装一遍深色,画面不变、图标还反着.
+→ 守卫:`install` 先 `Theme::update(|t| t.mode = mode)`,再第二次 update 铺色板.
+→ 测试:`views::tests::toggling_the_theme_flips_the_mode_and_the_palette`.
+
+**坑 2:打开比视口矮的文件 / 滚到文末 → CPU 占满、每帧重读磁盘.**
+两个源同时存在:(a)`UniformList::measure_item` 每帧用 `ix..ix+1`(默认 `0..1`)调**同一个 item builder** 量行高,`ensure_range` 把"量第 0 行"当成"用户滚到第 0 行",把窗口拉回顶部;(b)§6 那条多出来的行让"未覆盖"永远成立,于是每帧重读同一段.
+→ 守卫(`ensure_range`):`range.end - range.start <= 1` 直接返回(测量不是滚动);`window_reaches_end()` + 请求起点在窗口内 → 直接返回(没事可读).
+→ 测试:`a_file_shorter_than_the_viewport_settles`、`jumping_to_the_last_line_settles`、`a_viewport_beyond_the_window_loads_but_a_measurement_does_not`(后者同时证明真实翻页没被误杀).
+→ **推论:不要在 `uniform_list` 的 item 闭包里做 IO 或改窗口状态,那个闭包同时被测量调用.**
+
+**坑 3:测试套件挂死而不是失败.** 见 §8 的 `run_until_parked` 与 `drain`.
+
+**坑 4:关了窗口进程还在,下次 `cargo run` 链接报 `LNK1104: 无法打开文件`.**
+关窗被 `on_window_should_close` 改成"隐藏到托盘"(`QuitMode::Explicit`).退出必须走托盘「退出」或终端 `Ctrl+C`.
+
+**坑 5:本机沙箱里的 `git rm -r` 会波及无关文件.** 实测一条命令指定 8 个路径,导致 278 个无关的已跟踪文件从工作区消失.删文件用 `rm -f` 逐个/小批量,每步 `git status --short` 核对数量.
+
+---
+
+## 10. 代码风格硬约束
+
+- **2 空格缩进**,行长不硬性(现存最长约 118 列).仓库**没有** `rustfmt.toml`,而 rustfmt 默认 4 空格--`cargo fmt --check` 现在会吐出 7000+ 行 diff.**不要跑 `cargo fmt`**,那会把整个仓库重排成噪音.
+- 注释写"为什么"(英文),用户可见字符串用中文.已有注释里引用的旧实现(React/Tauri)是**历史对照**,不是待办.
+- 错误用 `anyhow::Result`;UI 线程不做磁盘 IO;非测试代码不 `unwrap()`(`main.rs` 开窗那一处 `expect` 是唯一例外).
+- 平台分支:`#[cfg(windows)]` 之外**必须**留可用的 fallback(`window.rs` 里隐藏失败就 `minimize_window()`),因为只有 Windows 被实测.
+- 依赖克制:目前只有 `gpui-kit`、`tray-icon`、`png`、`encoding_rs(_io)`、`regex`、`log`、`env_logger`、`anyhow`、`windows`/`raw-window-handle`.加依赖前先问一下.
+
+---
+
+## 11. 常见改动落点
+
+| 想改 | 去这几个文件 |
+|---|---|
+| 行网格的样子(行高、行号列、命中高亮) | `views/main_view.rs`(`ROW_HEIGHT`、`GUTTER_WIDTH`、`line_grid`)+ `theme.rs` 的派生函数 |
+| 工具栏/标签条/状态栏文案与按钮 | `views/main_view.rs`(`toolbar`/`tab_strip`/`status_bar`/`meta_text`) |
+| 某个对话框的字段与交互 | `views/find_panel.rs`(只画字段)+ `actions.rs`(`open_panel`/`close_panel` 的状态机) |
+| 快捷键 | `main.rs` 的 `bind_keys` + `lib.rs` 的 `actions!` + `main_view` 的 `on_action` |
+| 取窗/滚动策略 | `app.rs` 的 `ensure_range`、`load_window`、`window_reaches_end` |
+| 配色 | 只改 `theme.rs`(`install`、`toggle`、`dark()`、`light()`) |
+| 编码识别、行索引、搜索、替换的算法 | `crates/large-text-core/src/*`(改这里要连带跑 `text_ops` 与 `session` 的测试) |
+| 托盘菜单项 | `platform/tray.rs`(`show_id` / `quit_id` + 120ms 轮询) |
+| 窗口关闭行为 | `platform/mod.rs` 的 `boot` + `platform/window.rs` |
+
+---
+
+## 12. 已知缺口(别当成 bug 去"修")
+
+- 仅 Windows 实测.Linux 要起托盘需给 `tray-icon` 加 `ksni` 或 `libappindicator` feature;macOS 完全未验证.
+- 没有安装器/打包链路(旧 `tauri.conf.json` 里的文件关联、MSI 都随 Tauri 删了).
+- 主题选择、最近打开列表**不持久化**;每次启动固定深色(`main.rs` 里 `install(cx, ThemeMode::Dark)`).
+- 全局快捷键未重新实现(旧 Tauri 插件装了但前端从未注册,等于零成本丢弃).
+- 「关标签页」没有键盘路径(§7 的 `CloseTab` 命名坑).
+- `docs/` 下两份迁移方案描述的是已删除的旧栈,不能当作现状依据.
+
+---
+
+## 13. 改完之后的验证清单
+
+```bash
+cargo test -p peek            # 40 项,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
+cargo check -p peek --bins    # 只有一个来自 Windows 增量锁文件的环境噪音警告,不应有别的
+cargo run -p peek -- <一个 20 行内的文件>   # 短文件路径:CPU 应立刻归零
+cargo run -p peek -- <一个 GB 级文件>       # 滚到末尾、跳行、搜索、替换
+```
+
+改动若触及 §5 的不变量或 §6 的契约,**先**补一个会失败的测试,再改实现.

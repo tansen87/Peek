@@ -1,0 +1,71 @@
+//! Application entry point.
+//!
+//! All of the app lives in the library; this file only owns process setup —
+//! logging, the GPUI application, key bindings, the first window — so the view
+//! and engine code stays testable.
+
+use gpui_kit::*;
+
+use peek::{CloseTab, Find, GotoLine, OpenFile, PeekApp, Replace, ToggleTheme};
+
+fn main() {
+  env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+    .format_timestamp_secs()
+    .init();
+
+  gpui_kit::application()
+    .with_assets(gpui_kit::assets::Assets)
+    // Closing the window hides it; only the tray's Quit (or `cx.quit()`)
+    // ends the process, which matches the Tauri build's `prevent_close`.
+    .with_quit_mode(QuitMode::Explicit)
+    .run(|cx| {
+      gpui_kit::init(cx);
+      gpui_kit::component::set_locale("zh-CN");
+      // The React build opened dark; a log reader at night is the case it was
+      // built for, so the dark palette is the default.
+      peek::theme::install(cx, gpui_kit::component::theme::ThemeMode::Dark);
+
+      cx.bind_keys([
+        KeyBinding::new("ctrl-o", OpenFile, None),
+        KeyBinding::new("ctrl-f", Find, None),
+        KeyBinding::new("ctrl-h", Replace, None),
+        KeyBinding::new("ctrl-g", GotoLine, None),
+        KeyBinding::new("ctrl-w", CloseTab, None),
+        KeyBinding::new("ctrl-t", ToggleTheme, None),
+        KeyBinding::new("ctrl-f4", CloseTab, None),
+        KeyBinding::new("escape", CloseTab, None),
+      ]);
+
+      let bounds = Bounds::centered(None, size(px(960.), px(680.)), cx);
+      let (handle, view) = gpui_kit::open_window(
+        WindowOptions {
+          window_bounds: Some(WindowBounds::Windowed(bounds)),
+          // 840×660 was the Tauri minimum; this window starts a little wider
+          // because a log line is longer than a dialog, and shrinks no further
+          // than the point where the gutter and the toolbar both still fit.
+          window_min_size: Some(size(px(560.), px(400.))),
+          titlebar: Some(TitlebarOptions {
+            title: Some("Peek".into()),
+            ..Default::default()
+          }),
+          app_id: Some("com.tansen.peek".into()),
+          ..Default::default()
+        },
+        cx,
+        |window, cx| cx.new(|cx| PeekApp::new(window, cx)),
+      )
+      .expect("failed to open the main window");
+
+      peek::platform::boot(handle, view.clone(), cx);
+
+      // Defer the startup file until after the first frame, so the window has a
+      // surface before a large memory map lands.
+      cx.defer(move |cx| {
+        if let Some(path) = peek::platform::take_pending_path(&view, cx) {
+          let _ = handle.update(cx, |_, window, cx| {
+            view.update(cx, |app, cx| app.open_path(path, window, cx));
+          });
+        }
+      });
+    });
+}
