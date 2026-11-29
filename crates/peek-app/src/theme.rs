@@ -2,8 +2,10 @@
 //!
 //! The direction, derived from what Peek is (a tool for standing in a 1 GB
 //! text file at 3am and finding one line): **calm, exact, unlit**. The world is
-//! a terminal at night — ink-dark surfaces, one warm amber accent borrowed from
-//! the cursor block, and text that never competes with the bytes it shows.
+//! a terminal — ink-dark surfaces for the night shift, warm paper for daylight,
+//! one amber accent borrowed from the cursor block, and text that never
+//! competes with the bytes it shows. The light palette is the default; the dark
+//! one is a `Ctrl+T` away.
 //!
 //! Why not the component defaults: gpui-component ships a light/dark pair with
 //! a blue selection and a pure neutral ramp. A blue selection inside a file of
@@ -40,14 +42,14 @@ const PAPER_600: u32 = 0x6E_67_5C;
 
 /// Replace the global palette, keeping the radii and fonts the components ship.
 ///
-/// `mode` goes in through its own `Theme::update` first: it is the field every
-/// component reads to decide light vs dark, and `update` reloads the registered
-/// theme for a new mode — a load that replaces the colors wholesale. So the
-/// palette is painted in a second pass, after that load, or the load wins.
+/// `Theme::change` — not `update` — because it loads the registered theme for
+/// `mode` even when that mode is already current. That load is what supplies
+/// the fonts and radii both modes should share, and it is skipped by `update`;
+/// at startup the mode always equals the default, so `update` alone would leave
+/// the first palette built on a different base than every later one. The load
+/// also replaces `colors` wholesale, so the palette goes on in a second pass.
 pub fn install(cx: &mut App, mode: ThemeMode) {
-  if Theme::global(cx).mode != mode {
-    Theme::update(cx, |theme| theme.mode = mode);
-  }
+  Theme::change(mode, None, cx);
   Theme::update(cx, |theme| {
     theme.colors = match mode {
       ThemeMode::Dark => dark(),

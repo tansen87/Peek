@@ -261,6 +261,60 @@ fn opening_the_same_path_twice_activates_instead_of_duplicating(cx: &mut TestApp
   teardown(&mut cx);
 }
 
+/// A `Checkbox` is a controlled element: it paints `checked` and reports the
+/// *opposite* on click. Painting the two flags from the values captured when
+/// the dialog opened left the box unticked forever and made every click report
+/// `true` again — the flag looked dead however often it was pressed.
+#[gpui_kit::test]
+fn the_find_flags_toggle_from_live_state(cx: &mut TestAppContext) {
+  let (app, mut cx) = boot(cx);
+  app.update_in(&mut cx, |app, window, cx| {
+    app.open_panel(Panel::Find, window, cx)
+  });
+  // One frame so the dialog's elements exist and are hit-testable.
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  assert!(!app.update(&mut cx, |app, _| app.case_sensitive));
+
+  cx.update(|window, cx| window.click("peek-case", cx));
+  assert!(
+    app.update(&mut cx, |app, _| app.case_sensitive),
+    "one click turns case sensitivity on"
+  );
+
+  // The dialog has to paint from the new state; a stale tick makes the next
+  // click report `true` yet again.
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  cx.update(|window, cx| window.click("peek-case", cx));
+  assert!(
+    !app.update(&mut cx, |app, _| app.case_sensitive),
+    "a second click turns it off again"
+  );
+
+  cx.update(|window, cx| window.click("peek-regex", cx));
+  app.update(&mut cx, |app, _| {
+    assert!(app.use_regex, "the regex flag toggles too");
+    assert!(!app.case_sensitive, "and does not drag the other flag with it");
+  });
+
+  // The text is part of the control: clicking the words toggles the box, the
+  // same way clicking the box does.
+  cx.update(|window, cx| window.click("peek-case-label", cx));
+  assert!(
+    app.update(&mut cx, |app, _| app.case_sensitive),
+    "the label ticks the box"
+  );
+  cx.update(|window, cx| window.click("peek-case-label", cx));
+  assert!(
+    !app.update(&mut cx, |app, _| app.case_sensitive),
+    "and a second click on the label clears it"
+  );
+  teardown(&mut cx);
+}
+
 #[gpui_kit::test]
 fn toolbar_buttons_open_their_dialogs(cx: &mut TestAppContext) {
   let (app, mut cx) = boot(cx);
@@ -674,5 +728,33 @@ fn toggling_the_theme_flips_the_mode_and_the_palette(cx: &mut TestAppContext) {
       dark,
       "toggling back must restore the dark page"
     );
+  });
+}
+
+/// The app boots light, and `ThemeMode::default()` is already `Light` — so the
+/// install at startup has no mode change to ride on. It still has to replace
+/// the palette; comparing against the palette's own page colours is what
+/// catches an install that silently kept the component default.
+#[gpui_kit::test]
+fn installing_light_lands_on_a_light_page(cx: &mut TestAppContext) {
+  // The two page colours from `theme.rs`: PAPER_000 and INK_950.
+  let light_page: gpui_kit::Hsla = gpui_kit::rgb(0xFD_FC_FA).into();
+  let dark_page: gpui_kit::Hsla = gpui_kit::rgb(0x14_13_11).into();
+
+  cx.update(gpui_kit::init);
+  cx.update(|cx| {
+    assert_eq!(
+      Theme::global(cx).mode,
+      ThemeMode::Light,
+      "the default the app boots into"
+    );
+
+    crate::theme::install(cx, ThemeMode::Light);
+    assert_eq!(Theme::global(cx).mode, ThemeMode::Light);
+    assert_eq!(Theme::global(cx).background, light_page);
+
+    crate::theme::install(cx, ThemeMode::Dark);
+    assert_eq!(Theme::global(cx).mode, ThemeMode::Dark);
+    assert_eq!(Theme::global(cx).background, dark_page);
   });
 }

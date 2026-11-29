@@ -5,6 +5,8 @@
 //! copied. `open_dialog` supplies the scrim, the focus trap, Esc and focus
 //! restoration, so each panel is now only its fields.
 
+use std::rc::Rc;
+
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
@@ -73,6 +75,19 @@ pub fn open(
     let border = cx.theme().border;
     let dialog = dialog.title(title).w(px(480.));
 
+    // The flags are painted from the view's current state, not from what they
+    // were when the dialog opened. A `Checkbox` is a controlled element: it
+    // renders `checked` and reports the opposite on click, so a captured
+    // `false` would show an unchecked box and report `true` on every click —
+    // the box would look dead no matter how often it was pressed.
+    let (case_sensitive, use_regex) = weak_for_build
+      .upgrade()
+      .map(|app| {
+        let app = app.read(cx);
+        (app.case_sensitive, app.use_regex)
+      })
+      .unwrap_or((case_sensitive, use_regex));
+
     match panel {
       Panel::Find | Panel::Replace => {
         let weak = weak_for_build.clone();
@@ -88,6 +103,7 @@ pub fn open(
                 .gap_5()
                 .child(flag(
                   "peek-case",
+                  "peek-case-label",
                   "区分大小写",
                   case_sensitive,
                   muted,
@@ -99,6 +115,7 @@ pub fn open(
                 ))
                 .child(flag(
                   "peek-regex",
+                  "peek-regex-label",
                   "正则表达式",
                   use_regex,
                   muted,
@@ -161,7 +178,7 @@ pub fn open(
             )
             .when(panel == Panel::Replace, |this| {
               this.child(
-                Label::new("替换会写回磁盘：先备份为 .bak，再原子改名")
+                Label::new("替换会写回磁盘：先备份为 .bak, 再原子改名")
                   .text_xs()
                   .text_color(muted),
               )
@@ -173,7 +190,7 @@ pub fn open(
           .gap_2()
           .child(Input::new(&goto).small().w_full())
           .child(
-            Label::new("输入行号后回车，Esc 取消")
+            Label::new("输入行号后回车, Esc 取消")
               .text_xs()
               .text_color(muted),
           ),
@@ -183,7 +200,7 @@ pub fn open(
           .gap_2()
           .child(Select::new(&encoding_select).small().w_full())
           .child(
-            Label::new("换编码会丢弃当前会话并重建索引，滚动位置回到第一行")
+            Label::new("换编码会丢弃当前会话并重建索引, 滚动位置回到第一行")
               .text_xs()
               .text_color(muted),
           ),
@@ -195,12 +212,35 @@ pub fn open(
 
 fn flag(
   id: &'static str,
+  label_id: &'static str,
   text: &'static str,
   checked: bool,
   muted: Hsla,
   weak: WeakEntity<PeekApp>,
   on_change: impl Fn(&mut PeekApp, bool, &mut Window, &mut Context<PeekApp>) + 'static,
 ) -> impl IntoElement {
+  let on_change: Rc<dyn Fn(&mut PeekApp, bool, &mut Window, &mut Context<PeekApp>)> =
+    Rc::new(on_change);
+
+  let from_box = {
+    let weak = weak.clone();
+    let on_change = on_change.clone();
+    move |value: &bool, window: &mut Window, cx: &mut App| {
+      weak.update(cx, |app, cx| on_change(app, *value, window, cx)).ok();
+    }
+  };
+
+  let from_label = {
+    let weak = weak.clone();
+    let on_change = on_change.clone();
+    // The label is part of the control, not decoration next to it: a flag whose
+    // text does nothing reads as broken, and the text is the bigger target.
+    // Toggling from the current value is the same gesture the box performs.
+    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+      weak.update(cx, |app, cx| on_change(app, !checked, window, cx)).ok();
+    }
+  };
+
   h_flex()
     .gap_2()
     .items_center()
@@ -208,9 +248,18 @@ fn flag(
       Checkbox::new(id)
         .xsmall()
         .checked(checked)
-        .on_change(move |value, window, cx| {
-          weak.update(cx, |app, cx| on_change(app, *value, window, cx)).ok();
-        }),
+        .on_change(from_box),
     )
-    .child(Label::new(text).text_xs().text_color(muted))
+    .child(
+      // The wrapper carries the id, which is also what keeps the `Label` inside
+      // from sharing an element id with the other flag's label. `test_support`
+      // is what lets a test click the words the way a mouse would; it is the
+      // same call the shipped components make on themselves.
+      div()
+        .id(label_id)
+        .test_support()
+        .cursor_pointer()
+        .on_click(from_label)
+        .child(Label::new(text).text_xs().text_color(muted)),
+    )
 }

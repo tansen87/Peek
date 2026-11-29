@@ -19,6 +19,7 @@
 - 触及 `PeekApp` 的状态不变量(`docs/index.md` §5)或 `get_lines` 的引擎契约(§6,`lines.len()` 在文末合法地比 `line_count` 少 1),先补一个会失败的测试再改实现.
 - UI 线程不读磁盘:重活一律 `cx.background_spawn`,结果用 `this.update_in` 落状态.同步孪生 `*_blocking` 只给测试用.
 - 颜色只能来自 `cx.theme()` 或 `theme::*`,视图里不写十六进制.
+- 在辅助函数里构造会进 a11y 树的元素(`Label`/`Button`/`Checkbox`)必须显式给 id:GPUI 默认拿**源码位置**当 id,辅助函数被调两次就会撞 id,debug 下直接 panic(`Duplicate a11y node id`),而测试不会激活 a11y、测不出来(§9 坑 6).
 
 ## 改完
 

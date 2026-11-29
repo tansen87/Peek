@@ -21,9 +21,10 @@ fn main() {
     .run(|cx| {
       gpui_kit::init(cx);
       gpui_kit::component::set_locale("zh-CN");
-      // The React build opened dark; a log reader at night is the case it was
-      // built for, so the dark palette is the default.
-      peek::theme::install(cx, gpui_kit::component::theme::ThemeMode::Dark);
+      // Light is the default: it matches the rest of the desktop and reads as
+      // the neutral choice. `Ctrl+T` still swaps to the dark palette (and the
+      // choice is not persisted yet — every start comes back here).
+      peek::theme::install(cx, gpui_kit::component::theme::ThemeMode::Light);
 
       cx.bind_keys([
         KeyBinding::new("ctrl-o", OpenFile, None),
