@@ -18,6 +18,8 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode, ScrollableElement as _};
 use gpui_kit::StatefulInteractiveElement as _;
+use gpui_kit::base::SelectableText;
+use gpui_kit::base::input::Copy as CopyText;
 use gpui_kit::*;
 
 use crate::app::{Panel, PeekApp};
@@ -85,6 +87,22 @@ impl PeekApp {
       }))
       .on_action(cx.listener(|this, _: &crate::CloseTab, window, cx| {
         this.close_panel(window, cx)
+      }))
+      // A real text selection is the precise answer, and the framework's copy
+      // action (on the base `Root`) already handles it. This only covers the
+      // other kind of selection: a whole line picked by clicking its number.
+      // An action listener consumes what it sees, so every path that does not
+      // copy has to hand the action on explicitly.
+      .on_action(cx.listener(|this, _: &CopyText, window, cx| {
+        if gpui_kit::base::TextSelection::has_selection(window, cx) {
+          cx.propagate();
+          return;
+        }
+        let Some(text) = this.selected_row_text() else {
+          cx.propagate();
+          return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
       }))
       .on_action(cx.listener(|_, _: &crate::ToggleTheme, _, cx| {
         theme::toggle(cx);
@@ -291,6 +309,7 @@ impl PeekApp {
 
     let wash = theme::match_wash(cx);
     let line_wash = theme::match_line_wash(cx);
+    let selection_wash = theme::selection_wash(cx);
     // The hit the strip is standing on is drawn solid instead of washed: with
     // thirty pale hits on screen, "which one did the arrows move to" is the only
     // question the grid has to answer.
@@ -311,6 +330,7 @@ impl PeekApp {
     let current = self.current_hit();
     let current_line = current.as_ref().map(|(line, _)| *line);
     let current_range = current.map(|(_, range)| range);
+    let selected_row = self.selected_row;
 
     uniform_list(
       "peek-lines",
@@ -361,19 +381,43 @@ impl PeekApp {
                 .unwrap_or_default()
             };
 
+            let picked = selected_row == Some(ix);
+
             h_flex()
+              .id(("row", ix))
+              .test_support()
               .h(px(ROW_HEIGHT))
               .when(is_hit, |this| this.bg(line_wash))
-              .hover(|this| this.bg(row_hover))
+              .when(picked, |this| this.bg(selection_wash))
+              // A hover style paints over the row's own background, so a picked
+              // row that is still under the pointer (which it is right after
+              // clicking its number) would look unpicked until the next
+              // keypress cleared the hover. The pick wins while hovered.
+              .hover(move |this| {
+                if picked { this } else { this.bg(row_hover) }
+              })
               .child(
                 div()
+                  .id(("gutter", ix))
+                  .test_support()
+                  // The number is the line's handle: clicking it selects the
+                  // whole line, the way a text editor's gutter does. The text
+                  // column clears that pick, because a drag there selects a
+                  // precise range instead — see the mouse-down below.
+                  .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_row = Some(ix);
+                    cx.notify();
+                  }))
                   .w(px(GUTTER_WIDTH))
                   .h(px(ROW_HEIGHT))
                   .flex()
                   .items_center()
                   .justify_end()
                   .pr_2()
-                  .bg(gutter_bg)
+                  // The grab-handle column keeps its own surface at rest; on a
+                  // picked row it steps aside so the wash runs unbroken from the
+                  // number to the text.
+                  .when(!picked, |this| this.bg(gutter_bg))
                   .border_r_1()
                   .border_color(hairline)
                   .font_family(mono.clone())
@@ -383,6 +427,16 @@ impl PeekApp {
               )
               .child(
                 div()
+                  .id(("line-text", ix))
+                  .test_support()
+                  .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                      if this.selected_row.take().is_some() {
+                        cx.notify();
+                      }
+                    }),
+                  )
                   .h(px(ROW_HEIGHT))
                   .flex()
                   .items_center()
@@ -393,7 +447,16 @@ impl PeekApp {
                   .text_size(mono_size)
                   .text_color(code_fg)
                   .whitespace_nowrap()
-                  .child(StyledText::new(text).with_highlights(highlights)),
+                  // A row is selectable text, not just painted glyphs: dragging
+                  // across the grid selects what the pointer crosses (and
+                  // double/triple-click take a word and a line), which is what
+                  // makes `Ctrl+C` mean anything here. The line index is the
+                  // element id, so a row keeps its identity while scrolling.
+                  .child(
+                    SelectableText::new(("line", ix), text)
+                      .highlights(highlights)
+                      .selection_color(selection_wash),
+                  ),
               )
               .into_any_element()
           })
@@ -408,6 +471,11 @@ impl PeekApp {
     .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
     .size_full()
     .into_any_element()
+  }
+
+  /// The whole line picked by its number, ready for the clipboard.
+  fn selected_row_text(&self) -> Option<String> {
+    self.line_at(self.selected_row?).map(str::to_string)
   }
 
   fn empty_state(&self, cx: &Context<Self>) -> AnyElement {

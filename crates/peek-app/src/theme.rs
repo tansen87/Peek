@@ -344,6 +344,14 @@ pub fn match_line_wash(cx: &App) -> Hsla {
   theme.warning.opacity(if theme.mode == ThemeMode::Dark { 0.10 } else { 0.12 })
 }
 
+/// The wash behind text the reader selected, and behind a line picked by its
+/// number. `selection` is a solid amber — laying it down flat would read as
+/// another *current search hit*, which is the one thing this app already draws
+/// solid, so the selection is the same colour at a third of the weight.
+pub fn selection_wash(cx: &App) -> Hsla {
+  Theme::global(cx).selection.opacity(0.35)
+}
+
 /// A hairline that does not compete with the grid of text.
 pub fn hairline(cx: &App) -> Hsla {
   let theme = Theme::global(cx);

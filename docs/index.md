@@ -143,6 +143,8 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 - **勾选框的文字是控件的一部分.** `flag()` 把 `on_click` 挂在包住 `Label` 的 `div` 上、按 `!checked` 取反,点击文字与点击方框同一语义;`div` 同时带 id 和 `.test_support()`(后者是组件自身也在用的注册方式,否则测试点不到它).不要在父容器上挂点击——点方框时会冒泡上去,一次点击变成两次取反.
 - 面板数据用 `PanelContext` **按值传递**.持有 `&mut PeekApp` 时**不要** `entity.read(cx)` 同一个 app,会触发 GPUI 的 double-borrow panic.
 - 快捷键链路:`main.rs` 的 `KeyBinding` → `lib.rs` 的 `actions!` → `main_view` 根节点 `on_action`.根节点的 `on_action` 是 **capture** 语义,否则 `InputState` 会在冒泡阶段吞掉 `Ctrl+F/H/G`.
+- **网格里的一行是可选中文本,不是画上去的字形.** 每一行用 `gpui_kit::base::SelectableText`(`ElementId` = `("line", ix)`,用绝对行号,滚动时不换身份)而不是 `StyledText`:由此获得窗口级文本选择(拖选、双击选词、三击选整行)与 `Ctrl+C`.复制链路不在本仓库里——base `Root` 挂了 `TextSelectionLayer` 并把 `ctrl-c` 绑到 `Copy`,它取 `TextSelection::selected_text` 写剪贴板;`Ctrl+C` 落在输入框里时由输入框自己的 `Input` context 先接走,不会串到网格.选区底色用 `theme::selection_wash`(=`theme.selection` 的 35%):`selection` 本身是实心琥珀,直接铺会和"当前命中"的实心块撞脸.`views::tests::dragging_over_the_grid_selects_and_copies_text` 钉住"拖选出来的就是 Ctrl+C 复制到的".
+- **点行号是"选中整行"的第二条路径**(`selected_row`).行号格子 `("gutter", ix)` 的点击把该行记进 `selected_row`,整行铺 `selection_wash`;**选中的行在 `.hover` 里不再上色**(否则 hover 盖住 wash,见 §9 坑 9),行号格子也不再画自己的 `gutter` 底,色带从行号连到文字;`Ctrl+C` 由 `main_view` 根节点的 `on_action::<input::Copy>` 处理:没有真实文本选择时才复制这一行.**Action 监听器默认消费 action**——不复制时必须 `cx.propagate()`,否则 base `Root` 的复制永远收不到,拖选复制会静默失效(踩过一次).反过来,在文本列按下(`("line-text", ix)` 的 `on_mouse_down`)或 `reveal_line`(箭头步进/结果行点击/跳行)都会清掉 `selected_row`,两条"选择"不会同时亮.
 - **查找/替换/跳转住在网格上方的条里，不是弹窗**（`Panel::{Find,Replace,Goto}` 走 `Panel::is_strip()`，只有编码还是对话框）。原因：模态盖住的正是被搜索的行，且焦点陷阱让网格不可用。条内交互：
   - 输入即搜，**搜的就是整个文件**（`Change` 订阅 → `search_whole_file`）。没有「当前窗口」这种范围：曾经有两条搜索路径，命中数和结果列表一滚动就对不上，而 `SearchEngine` 本来就是 GB 文件能搜的前提。同一时刻只跑一个扫描（`searching`），扫描期间的新改动由完成回调处理——它拿「查询 + `case_sensitive` + `use_regex`」跟启动时比对，变过就按最新的一次重跑，所以最后一个 pattern 一定赢
   - 查找/替换是同一个条的两行，字段左边的 `find-mode` 按钮切换（图标即去向：`Replace` 表示去替换、`Search` 表示回查找）;工具栏的 `Ctrl+F`/`Ctrl+H` 只是从外面选模式。原来的「全文件」按钮已删——唯一的搜索就是全文件
@@ -205,6 +207,11 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 → 守卫:`theme.rs` 里把 `button` / `button_primary` / `button_secondary` / `button_danger` / `button_warning` / `button_success` / `button_info` 各组的 base+hover+active+foreground 全部赋值(两套色板都要),语义色也补齐 `*_hover` / `*_active`.
 → 测试:`views::tests::every_button_style_has_a_visible_colour`(逐组断言 alpha > 0,去掉任意一组立刻失败)、`the_scope_buttons_keep_the_right_edge`(有无危险按钮时,「整个文件」的右边缘必须一致).
 
+**坑 9:点行号后整行不变色,按一下 `Ctrl+C` 才"好".**
+行背景走 `.when(picked, bg(selection_wash))`,同一行还有 `.hover(bg(list_hover))`.hover 是**状态样式,永远画在基样式之上**,而刚点完行号时光标正停在这一行,于是 wash 被 hover 盖住;按键之后看起来"变对了",是因为 GPUI 默认在键盘输入后抑制 hover(直到下一次鼠标移动),hover 一撤,基样式才露出来.两个症状(点了没反应、按键才变色)是同一个原因.
+→ 守卫:`.hover` 闭包里判断 `picked`,选中的行不再画 hover;行号格子在选中时也不画自己的 `gutter` 底(否则那一列的悬停/底色会截断色带),让 wash 从行号一直铺到文字.
+→ 测试:`views::tests::a_picked_row_shows_its_wash_while_hovered`(先让鼠标停在该行,再点行号,直接读 `painted_quads` 里这一行的填充色).把 `.hover` 改回无条件上色,该断言立即失败——这类"画出来才知道"的 bug,状态断言是抓不住的.
+
 ---
 
 ## 10. 代码风格硬约束
@@ -221,7 +228,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 
 | 想改 | 去这几个文件 |
 |---|---|
-| 行网格的样子(行高、行号列、命中高亮) | `views/main_view.rs`(`ROW_HEIGHT`、`GUTTER_WIDTH`、`line_grid`)+ `theme.rs` 的派生函数 |
+| 行网格的样子(行高、行号列、命中高亮、拖选复制) | `views/main_view.rs`(`ROW_HEIGHT`、`GUTTER_WIDTH`、`line_grid`)+ `theme.rs` 的派生函数 |
 | 结果面板的高度与拖拽分割线 | `views/main_view.rs` 的 `body`(`v_resizable` + `resizable_panel().size/size_range`)、`results_strip` 的 `h_full`/`flex_1` |
 | 行网格的滚动条 / 横向滚动 | `views/main_view.rs` 的 `grid_area`(两条 `Scrollbar` 共用列表的 `base_handle`)、`line_grid` 里 `with_width_from_item` + `ListHorizontalSizingBehavior::Unconstrained`、`app.rs` 的 `longest_line_row` |
 | 窗口/任务栏图标 | `build.rs` + `peek.rc` + `icons/icon.ico` |
@@ -246,6 +253,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 - **查找只有整文件一种范围**,所以查找行里没有「当前窗口 / 整个文件」的选择,也没有单独的「全文件」按钮;代价是输入时每次都扫整个文件(一次一个,见 §5 的 `searching`),GB 文件里打字会有可感知的等待.
 - **替换只有「全部替换」**(`replace_text` 固定 `replace_all = true`),所以替换行里同样没有范围选择;`use_regex` 与「区分大小写」都真正生效.
 - **替换是逐行匹配的**:`perform_streaming_replace` 用 `reader.lines()`,正则**不能跨行**(与搜索的命中单位一致).替换串在正则模式下支持 `$1` / `${name}` 引用分组,字面模式不动 `$`.正则写错时错误从 `InvalidInput` 冒到状态栏「替换失败: …」.计数是"被改动的行数",不是命中次数.
+- **单击行号=选中整行,Ctrl+C 复制这一行**;单击正文是清空选区,正文里的整行复制用三击或从左拖到右.行号与"当前命中"的实心块是两套含义(前者 35% 洗色,后者实心),别把它们的底色对调.
 - 横向滚动会带着行号列一起左移(`uniform_list` 只有一个滚动面,行号是行的一部分).要固定行号列得拆成两条列表共用一个滚动句柄,尚未做.
 - `docs/` 下两份迁移方案描述的是已删除的旧栈,不能当作现状依据.
 

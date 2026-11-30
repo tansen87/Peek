@@ -444,6 +444,167 @@ fn arrow_keys_step_through_the_matches(cx: &mut TestAppContext) {
   teardown(&mut cx);
 }
 
+/// The grid used to paint glyphs that could not be selected, so `Ctrl+C` had
+/// nothing to copy. Rows are selectable text now: a drag selects what the
+/// pointer crosses and the root's copy action puts it on the clipboard.
+#[gpui_kit::test]
+fn dragging_over_the_grid_selects_and_copies_text(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("select.txt");
+  std::fs::write(&path, "alpha beta gamma\nsecond line\n").unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let handle = app.read(cx).focus_handle.clone();
+    handle.focus(window, cx);
+    let _ = window.draw(cx);
+  });
+
+  let first = cx.update(|window, _| window.find(("line-text", 0usize)).bounds());
+  let from = gpui_kit::point(first.left() + px(2.), first.center().y);
+  let to = gpui_kit::point(first.left() + px(80.), first.center().y);
+  cx.update(|window, cx| window.drag(from, to, cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  let selected = cx.update(|window, cx| gpui_kit::base::TextSelection::selected_text(window, cx));
+  assert!(
+    selected.trim_start().starts_with("alpha"),
+    "the drag must select the text it crossed, got {selected:?}"
+  );
+  assert!(
+    !selected.contains("second line"),
+    "a drag inside one row must not reach the next, got {selected:?}"
+  );
+
+  cx.simulate_keystrokes("ctrl-c");
+  let copied = cx.update(|_, cx| {
+    cx.read_from_clipboard()
+      .and_then(|item| item.text())
+  });
+  assert_eq!(
+    copied.as_deref().map(str::trim),
+    Some(selected.trim()),
+    "Ctrl+C copies exactly the selected text"
+  );
+  teardown(&mut cx);
+}
+
+/// The line number is the row's handle: clicking it picks the whole line and
+/// `Ctrl+C` copies it. Pressing in the text column gives that up, because a drag
+/// there selects an exact range instead — the two highlights must never both be
+/// on screen claiming to be "the selection".
+#[gpui_kit::test]
+fn clicking_a_line_number_selects_and_copies_the_line(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("gutter.txt");
+  std::fs::write(&path, "first line\nsecond line\nthird line\n").unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let handle = app.read(cx).focus_handle.clone();
+    handle.focus(window, cx);
+    let _ = window.draw(cx);
+  });
+
+  cx.update(|window, cx| window.click(("gutter", 1usize), cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.selected_row, Some(1), "the clicked number picks its line")
+  });
+
+  cx.simulate_keystrokes("ctrl-c");
+  let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+  assert_eq!(
+    copied.as_deref(),
+    Some("second line"),
+    "Ctrl+C copies the picked line"
+  );
+
+  let text_bounds = cx.update(|window, _| window.find(("line-text", 1usize)).bounds());
+  let at = gpui_kit::point(text_bounds.left() + px(6.), text_bounds.center().y);
+  cx.update(|window, cx| window.drag(at, at, cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  app.update(&mut cx, |app, _| {
+    assert_eq!(
+      app.selected_row, None,
+      "a press in the text column hands the selection back to the text"
+    )
+  });
+  teardown(&mut cx);
+}
+
+/// The row fill a painted frame put on `row`: the widest quad starting at its
+/// top edge. Hover and pick are both painted as that one quad.
+fn painted_row_background(
+  window: &mut gpui_kit::Window,
+  row: Bounds<gpui_kit::Pixels>,
+) -> Option<gpui_kit::Background> {
+  // `painted_quads` is in device pixels; the layout bounds are logical ones.
+  let scale = window.scale_factor();
+  let top = f32::from(row.origin.y) * scale;
+  let width = f32::from(row.size.width) * scale;
+  window
+    .painted_quads()
+    .iter()
+    .filter(|quad| {
+      (quad.bounds.origin.y.0 - top).abs() < 0.5 && quad.bounds.size.width.0 >= width - 1.
+    })
+    .map(|quad| quad.background)
+    .next_back()
+}
+
+/// The complaint: clicking a number painted nothing, and the row only darkened
+/// after `Ctrl+C`. Both halves had one cause — a hover style paints over the
+/// row's own background, and the pointer is still on the row it just clicked;
+/// the keypress merely cleared the hover and let the pick show through.
+#[gpui_kit::test]
+fn a_picked_row_shows_its_wash_while_hovered(cx: &mut TestAppContext) {
+  use gpui_kit::component::ActiveTheme as _;
+
+  let dir = temp_dir();
+  let path = dir.path().join("picked.txt");
+  std::fs::write(&path, "first\nsecond\n").unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  let row = cx.update(|window, _| window.find(("row", 1usize)).bounds());
+  cx.simulate_mouse_move(row.center(), None, gpui_kit::Modifiers::default());
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  let hover = cx.update(|_, cx| gpui_kit::Background::from(cx.theme().list_hover));
+  assert_eq!(
+    cx.update(|window, _| painted_row_background(window, row)),
+    Some(hover),
+    "precondition: the pointer is over the row"
+  );
+
+  cx.update(|window, cx| window.click(("gutter", 1usize), cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  let wash = cx.update(|_, cx| gpui_kit::Background::from(crate::theme::selection_wash(cx)));
+  assert_eq!(
+    cx.update(|window, _| painted_row_background(window, row)),
+    Some(wash),
+    "the picked row keeps its wash under the pointer"
+  );
+  teardown(&mut cx);
+}
+
 #[gpui_kit::test]
 fn toolbar_buttons_open_the_strip(cx: &mut TestAppContext) {
   let (app, mut cx) = boot(cx);

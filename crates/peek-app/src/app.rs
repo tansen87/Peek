@@ -136,6 +136,11 @@ pub struct PeekApp {
   pub current_match: usize,
 
   pub panel: Panel,
+  /// Row whose line number was clicked, as a 0-based grid row. It is the
+  /// "selected line" of a text editor: drawn with the selection wash and copied
+  /// by `Ctrl+C` when no text is selected. Clicking text clears it, because the
+  /// window's own text selection is the more precise answer at that point.
+  pub selected_row: Option<usize>,
   /// True while a background read, search or replace is in flight.
   pub busy: bool,
   /// True while a whole-file scan holds the session store. A query change that
@@ -255,6 +260,7 @@ impl PeekApp {
       total_matches: 0,
       current_match: 0,
       panel: Panel::None,
+      selected_row: None,
       busy: false,
       searching: false,
       status: SharedString::default(),
@@ -306,6 +312,9 @@ impl PeekApp {
     let Some(total) = self.active_tab().map(|t| t.line_count) else {
       return;
     };
+    // Moving the view elsewhere ends the picked line: the two are both "the
+    // selection", so they cannot stay lit in different rows.
+    self.selected_row = None;
     let target = line.clamp(1, total.max(1));
     let row = target - 1;
     self.scroll.scroll_to_item_strict(row, ScrollStrategy::Center);
@@ -488,6 +497,7 @@ impl PeekApp {
         self.lines = first_window.unwrap_or_default();
         self.matches.clear();
         self.total_matches = 0;
+        self.selected_row = None;
         self.status = SharedString::default();
         self.sync_title(window);
       }
