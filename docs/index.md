@@ -9,7 +9,7 @@
 > 2. 新增/删除模块、改变不变量、修掉一个坑 → 同步改这里,并写上是哪个测试盯着的.
 > 3. 不写教程,不写营销语.读者是模型,它只需要边界条件.
 >
-> 最后同步:2026-12-01(删除表格模式的列统计:表头只显示列名,底部面板只剩匹配/书签;下拉 scrim 加 `.occlude()` 修掉"选完分隔符后格子被选中";`cargo test -p peek` 88 项全绿时的状态).
+> 最后同步:2026-12-01(标题栏重排:去掉 Peek 字标,路径居中成为拖拽区,视图与分隔符收进左侧 `表格 ▾`;`cargo test -p peek` 89 项全绿时的状态).
 
 ---
 
@@ -31,7 +31,7 @@ Peek 是一个 Windows 桌面大文件文本查看器(GB 级日志),单个 GPUI 
 | 运行(开发) | `cargo run -p peek` |
 | 带文件启动 | `cargo run -p peek -- "D:\logs\big.log"` |
 | 开日志 | `RUST_LOG=debug cargo run -p peek`(bash)/ `$env:RUST_LOG="debug"`(PowerShell) |
-| 全部测试 | `cargo test -p peek`(88 项,约 0.3s) |
+| 全部测试 | `cargo test -p peek`(89 项,约 0.3s) |
 | 单个测试 | `cargo test -p peek --lib ensure_range` |
 | 增量编译耗时 | 约 10 秒,时间基本花在链接 |
 
@@ -121,7 +121,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 | `sessions` | `SessionStore`,按 `PathBuf` 缓存 mmap 与行索引;换编码/替换后必须 `reopen` |
 | `scroll` | `UniformListScrollHandle`(列表自绘滚动) |
 | `panel` | `Panel::{None, Find, Replace, Goto, Encoding}`,取代旧版的 5 个布尔 |
-| `title_menu` | 标题栏里开着的下拉(`TitleMenu::{Delimiter, Encoding}`),同一时刻只有一个 |
+| `title_menu` | 标题栏里开着的下拉(`TitleMenu::{Table, Encoding}`),同一时刻只有一个 |
 | `title_anchors` | 两个下拉触发器在 prepaint 里量到的窗口坐标;弹层靠它挂在自己触发器下面 |
 | `view_mode` | `Text` / `Table`。`.csv`/`.tsv` 打开即 `Table`;工具栏「表格 / 文本」可切回原文 |
 | `bottom_tab`, `bottom_open` | 底部面板的当前标签(匹配/书签)与开关;两者共用同一个分割高度 |
@@ -162,10 +162,12 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 - **网格里的一行是可选中文本,不是画上去的字形.** 每一行用 `gpui_kit::base::SelectableText`(`ElementId` = `("line", ix)`,用绝对行号,滚动时不换身份)而不是 `StyledText`:由此获得窗口级文本选择(拖选、双击选词、三击选整行)与 `Ctrl+C`.复制链路不在本仓库里——base `Root` 挂了 `TextSelectionLayer` 并把 `ctrl-c` 绑到 `Copy`,它取 `TextSelection::selected_text` 写剪贴板;`Ctrl+C` 落在输入框里时由输入框自己的 `Input` context 先接走,不会串到网格.选区底色用 `theme::selection_wash`(=`theme.selection` 的 35%):`selection` 本身是实心琥珀,直接铺会和"当前命中"的实心块撞脸.`views::tests::dragging_over_the_grid_selects_and_copies_text` 钉住"拖选出来的就是 Ctrl+C 复制到的".
 - **点行号是"选中整行"的第二条路径**(`selected_row`).行号格子 `("gutter", ix)` 的点击把该行记进 `selected_row`,整行铺 `selection_wash`;**选中的行在 `.hover` 里不再上色**(否则 hover 盖住 wash,见 §9 坑 9),行号格子也不再画自己的 `gutter` 底,色带从行号连到文字;`Ctrl+C` 由 `main_view` 根节点的 `on_action::<input::Copy>` 处理:没有真实文本选择时才复制这一行.**Action 监听器默认消费 action**——不复制时必须 `cx.propagate()`,否则 base `Root` 的复制永远收不到,拖选复制会静默失效(踩过一次).反过来,在文本列按下(`("line-text", ix)` 的 `on_mouse_down`)或 `reveal_line`(箭头步进/结果行点击/跳行)都会清掉 `selected_row`,两条"选择"不会同时亮.
 - **标题栏是自己画的,一行 36px**(`title_bar`).`WindowOptions.titlebar.appears_transparent = true` 让 Windows 不再绘制非客户区标题栏,于是原来的"系统标题栏 32 + 工具栏 32"合成一行:
-  - A 段 = 文档身份:`Peek` + 竖线 + 路径(斜杠分隔,父级 muted、叶子正文色).整段挂 `WindowControlArea::Drag`,**路径字上也能拖动窗口**,双击最大化由系统处理;路径超宽时父级先省略(`flex_shrink(999.)`),叶子再省(`flex_shrink(1.)`),动作区位置不动.
-  - B 段 = 六个动作(打开/查找/替换/跳到行/列筛选/标记),`Button::ghost().small().icon()` 24×24,图标 16px、1.5 描边,提示里带快捷键.**按钮 id 保持 `open`/`find`/`replace`/`goto`/`filter`/`bookmark`**,`the_toolbar_buttons_are_evenly_spaced` 还在盯它们.
-  - C 段 = `表格|文本` 两段式(两段都画,当前那段亮,`set_view_mode` 直接选中而不是切换)+ 两个下拉 + 主题.
-  - D 段 = 三个窗口按钮 46×35,`WindowControlArea::{Min,Max,Close}`,关闭 hover 用 `danger`;点击处理只是非 Windows 平台的兜底,Windows 上走系统.
+  - A 段 = 六个动作(打开/查找/替换/跳到行/列筛选/标记),`Button::ghost().small().icon()` 24×24,图标 16px、1.5 描边,提示里带快捷键,`pl 8 / pr 4`.**按钮 id 保持 `open`/`find`/`replace`/`goto`/`filter`/`bookmark`**,`the_toolbar_buttons_are_evenly_spaced` 还在盯它们.
+  - B 段 = `表格 ▾`(只对 CSV 出现).触发器显示当前表现(`表格`/`文本`),菜单里是「视图」两行(`("menu-view", ix)`,当前项带勾)+ 分隔线 + 「分隔符」五行(`("menu-delimiter", ix)`).视图与分隔符都只影响表格表现,所以合成一个菜单.它放在路径**左边**:右侧的编码/主题/窗口按钮比左侧动作组宽得多,放在右边会把居中的路径明显推左(实测偏 70px;放左边后约 14px).
+  - C 段 = 路径居中的拖拽区(`title-path`,flex_1).没有 `Peek` 字标,路径是这一行唯一的主体:目录 muted、叶子正文色;超宽时目录先缩(`flex_shrink(999.)`),文件名保留(`flex_shrink(1.)`).整段挂 `WindowControlArea::Drag`,**路径两侧的空白也能拖动窗口**,双击最大化由系统处理.
+  - D 段 = `编码 ▾` + 主题 + 三个窗口按钮 46×35,`WindowControlArea::{Min,Max,Close}`,关闭 hover 用 `danger`;点击处理只是非 Windows 平台的兜底,Windows 上走系统.
+  - **路径居中的做法**:拖拽区 `justify_center`,里面的路径块 `min_w_0` 按内容宽度收缩;`the_title_bar_holds_everything_in_one_row` 断言路径块中心与拖拽区中心相差 <1px,且顺序是 动作 → 表格▾ → 路径 → 编码 → 主题.
+  - **窗口没有系统描边**:系统开着「强调色用于标题栏和窗口边框」时,Windows 会给带原生边框的窗口描一圈 1px 强调色线(浅色下是一条蓝线,出现在左/右/下边缘).`platform::boot` 启动时调 `platform::window::remove_os_border`:Win11 用 `DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE`;该属性在 Win10 上调用失败,退回 `DWMWA_NCRENDERING_POLICY = DWMNCRP_DISABLED`(代价见 §12).窗口缩放命中由 GPUI 自己的 `WM_NCHITTEST` 算,不依赖 DWM 的非客户区渲染.
   - **下拉是 `deferred` 之外的普通绝对层**:触发器在 prepaint 里用 `canvas` 记下自己的窗口坐标(`title_anchors`),弹层由根视图按这个坐标 `absolute().left(x).top(TITLE_BAR_HEIGHT+2)`,因为它是根节点的最后一个子节点,所以画在网格之上.`title_menu` 打开时根节点还插一层 `title-menu-scrim`(从 36px 往下,带 `.occlude()`),点别处就关,且点击/悬停都不会漏到下面的网格(§9 坑 12).
   - 打开下拉时把焦点收回到 `focus_handle`:否则插入符可能停在查找框里,`Esc` 会被输入框自己的绑定吃掉,`close_panel` 收不到.`close_panel` 的第一件事就是关下拉,`Esc` 因此先关弹层再关条.
 - **表格模式(`ViewMode::Table`)是另一套选择模型**.`.csv`/`.tsv` 打开自动进入:表头固定 28px、行号槽用 absolute 覆盖层冻结(只读 `base_handle.offset()`,不读文件),单元格按列宽排布.
@@ -263,7 +265,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 → 测试:`views::tests::the_title_bar_icons_are_bundled`(逐个 `Assets.load(path)`,缺一个就报路径).
 (b) 弹层位置:`deferred(anchored().position(..))` 的坐标是"deferred 元素在父容器里的位置 + position",不是窗口坐标;放在行内时菜单会飘到行中间往下 30px.
 → 守卫:触发器用 `canvas(|bounds, ..| 写 title_anchors)` 量到窗口坐标,弹层放**根节点最后**,`absolute().left(x).top(36+2)`.
-→ 测试:`the_delimiter_dropdown_rehangs_the_table`(菜单左边 == 触发器左边、上边 == `TITLE_BAR_HEIGHT+2`).
+→ 测试:`the_table_menu_rehangs_and_resplits_the_table`(菜单左边 == 触发器左边、上边 == `TITLE_BAR_HEIGHT+2`).
 (c) `Esc` 落空:焦点在查找框里时,输入框自己的 `escape` 绑定先吃掉按键,`close_panel` 根本收不到(条容器上的 `on_key_down` 也救不了,焦点不在条里).
 → 守卫:打开下拉时 `focus_handle.focus(window, cx)`(弹层接管键盘),`close_panel` 第一件事是 `close_title_menu`.
 → 测试:`escape_closes_the_dropdown_before_the_strip`(直接派发 `CloseTab`,因为键位表在 `main.rs`、测试 harness 没装).
@@ -299,6 +301,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 | 结果面板的高度与拖拽分割线 | `views/main_view.rs` 的 `body`(`v_resizable` + `resizable_panel().size/size_range`)、`results_strip` 的 `h_full`/`flex_1` |
 | 行网格的滚动条 / 横向滚动 | `views/main_view.rs` 的 `grid_area`(两条 `Scrollbar` 共用列表的 `base_handle`)、`line_grid` 里 `with_width_from_item` + `ListHorizontalSizingBehavior::Unconstrained`、`app.rs` 的 `longest_line_row` |
 | 窗口/任务栏图标 | `build.rs` + `peek.rc` + `icons/icon.ico` |
+| 窗口系统描边(强调色 1px 线) | `platform/window.rs` 的 `remove_os_border`(由 `platform/mod.rs` 的 `boot` 在启动时调用) |
 | 工具栏/标签条/状态栏文案与按钮 | `views/main_view.rs`(`toolbar`/`tab_strip`/`status_bar`/`meta_text`) |
 | 某个对话框的字段与交互 | `views/find_panel.rs`(只画字段)+ `actions.rs`(`open_panel`/`close_panel` 的状态机) |
 | 快捷键 | `main.rs` 的 `bind_keys` + `lib.rs` 的 `actions!` + `main_view` 的 `on_action` |
@@ -323,6 +326,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 - **单击行号=选中整行,Ctrl+C 复制这一行**;单击正文是清空选区,正文里的整行复制用三击或从左拖到右.行号与"当前命中"的实心块是两套含义(前者 35% 洗色,后者实心),别把它们的底色对调.
 - 横向滚动会带着行号列一起左移(文本模式;`uniform_list` 只有一个滚动面,行号是行的一部分).**表格模式已用冻结的行号覆盖层解决**,文本模式仍会左移.
 - **筛选是列条件的 AND**,只支持 `列名:值` / `列名=值` / `-列名:值`;没有布尔表达式,不跨行.结果上限 200 万行,UTF-16 暂不支持.引号内换行仍按物理行处理(按记录解析未做).
+- Windows 10 上为了去掉强调色描边,窗口关掉了 DWM 非客户区渲染,**因此没有系统投影**(Win11 走 `DWMWA_BORDER_COLOR`,投影保留).
 - **会话文件**在 `%APPDATA%\peek\session`,只恢复"上次活动的标签"的位置/书签/视图模式;其它标签重新打开时从顶部开始.测试下(`cfg!(test)`)不读写该文件.
 - `docs/` 下两份迁移方案描述的是已删除的旧栈,不能当作现状依据.
 
@@ -331,7 +335,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 ## 13. 改完之后的验证清单
 
 ```bash
-cargo test -p peek            # 88 项,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
+cargo test -p peek            # 89 项,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
 cargo check -p peek --bins    # 只有一个来自 Windows 增量锁文件的环境噪音警告,不应有别的
 cargo run -p peek -- <一个 20 行内的文件>   # 短文件路径:CPU 应立刻归零
 cargo run -p peek -- <一个 GB 级文件>       # 滚到末尾、跳行、搜索、替换

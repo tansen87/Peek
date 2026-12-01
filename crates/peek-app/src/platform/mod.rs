@@ -39,6 +39,11 @@ pub fn boot(handle: AnyWindowHandle, view: Entity<PeekApp>, cx: &mut App) {
     }
   }
 
+  // Windows 11 outlines a focused window in the system accent colour. The app
+  // fills the frame itself, so that line is just a blue hairline on three
+  // edges; ask DWM to drop it before the first frame.
+  let _ = handle.update(cx, |_, window, _| window::remove_os_border(window));
+
   // Start with focus on the view so the very first keystroke has an owner.
   let focus_handle = view.read(cx).focus_handle.clone();
   let _ = handle.update(cx, |_, window, cx| {

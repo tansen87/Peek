@@ -121,8 +121,8 @@ impl PeekApp {
           .px_3()
           .gap_2()
           .items_center()
-          // The width of the find row's mode button, so the fields line up.
-          .child(div().w(px(24.)))
+          // No mode button on this row: its field starts at the strip's own
+          // padding instead of being indented to line up with the find row.
           .child(
             div()
               .id("filter-field")

@@ -137,11 +137,12 @@ pub enum Panel {
 }
 
 /// The two dropdowns that live in the title bar. The window hides its own title
-/// bar, so these open as a deferred popup under their trigger instead of a
-/// dialog — one field is the whole state, and opening one closes the other.
+/// bar, so these open as a popup under their trigger instead of a dialog - one
+/// field is the whole state, and opening one closes the other.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TitleMenu {
-  Delimiter,
+  /// Presentation for a file with columns: 表格 / 文本 plus the delimiter.
+  Table,
   Encoding,
 }
 
@@ -150,7 +151,7 @@ impl TitleMenu {
   /// every frame and only one of them is the popup's anchor.
   pub fn index(self) -> usize {
     match self {
-      TitleMenu::Delimiter => 0,
+      TitleMenu::Table => 0,
       TitleMenu::Encoding => 1,
     }
   }
@@ -1056,8 +1057,9 @@ impl PeekApp {
     self.set_view_mode(next, cx);
   }
 
-  /// Pick a presentation outright. The title bar is a two-segment switch, so it
-  /// says which one was clicked instead of leaving it to "the other one".
+  /// Pick a presentation outright. The table menu lists both modes with the
+  /// current one checked, so it says which one was clicked instead of leaving
+  /// it to "the other one".
   pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
     if self.table().is_none() {
       self.status = "这个文件没有可识别的列".into();

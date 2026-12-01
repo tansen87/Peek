@@ -305,12 +305,13 @@ impl PeekApp {
   /// The window's own title bar.
   ///
   /// The system title bar is hidden (`WindowOptions::titlebar.appears_transparent`),
-  /// so this single row is all of the chrome above the tabs: the document, its
-  /// actions, the two dropdowns and the window buttons. It replaces what used to
-  /// be two rows — a system title repeating the tab's file name, and a toolbar of
-  /// five equal text buttons.
+  /// so this single row is all of the chrome above the tabs: the actions on the
+  /// left, the document path centered in its drag band, then the table menu, the
+  /// encoding dropdown, the theme and the window buttons. It replaces what used
+  /// to be two rows — a system title repeating the tab's file name, and a toolbar
+  /// of five equal text buttons.
   ///
-  /// The document block is also the drag surface: Windows routes presses on a
+  /// The centered band is also the drag surface: Windows routes presses on a
   /// `WindowControlArea::Drag` hitbox to `WM_NCHITTEST`/`HTCAPTION`, which is
   /// what makes dragging and double-click-to-maximize work with no code here.
   fn title_bar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -321,18 +322,21 @@ impl PeekApp {
     let muted = cx.theme().muted_foreground;
     let faint = muted.opacity(0.72);
     let text = cx.theme().foreground;
-    let border = cx.theme().border;
 
-    // A: the document. `title_path` splits the folder chain from the file name so
-    // the chain can ellipsize while the name stays legible.
+    // A: the document, centered. `title_path` splits the folder chain from the
+    // file name so the chain ellipsizes first and the name stays legible. The
+    // whole band is the drag surface: Windows routes presses on a
+    // `WindowControlArea::Drag` hitbox to `WM_NCHITTEST`/`HTCAPTION`, so the
+    // empty space on either side of the path moves the window too.
     let (chain, leaf) = match self.title_path() {
       Some((chain, leaf)) => (Some(chain), leaf),
       None => (None, String::from("拖入文件，或按 Ctrl+O 打开")),
     };
     let empty = chain.is_none();
     let path = h_flex()
+      .id("title-path-text")
+      .test_support()
       .min_w_0()
-      .flex_1()
       .items_center()
       .gap(px(0.))
       .when_some(chain, |this, chain| {
@@ -361,25 +365,16 @@ impl PeekApp {
           .child(SharedString::from(leaf)),
       );
 
-    let ident = h_flex()
-      .id("title-ident")
+    let path_band = h_flex()
+      .id("title-path")
       .test_support()
       .window_control_area(WindowControlArea::Drag)
-      .h_full()
       .flex_1()
       .min_w_0()
+      .h_full()
+      .justify_center()
       .items_center()
-      .gap_2()
-      .pl_2p5()
-      .child(
-        div()
-          .flex_shrink_0()
-          .text_size(px(11.5))
-          .font_weight(FontWeight::MEDIUM)
-          .text_color(text.opacity(0.72))
-          .child("Peek"),
-      )
-      .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
+      .px_3()
       .child(path);
 
     // B: the document actions. Icons only — the tooltip carries the word and its
@@ -388,7 +383,8 @@ impl PeekApp {
       .flex_shrink_0()
       .items_center()
       .gap(px(2.))
-      .px_1()
+      .pl_2()
+      .pr_1()
       .child(
         Button::new("open")
           .ghost()
@@ -451,75 +447,33 @@ impl PeekApp {
           .on_click(cx.listener(|this, _, _, cx| this.toggle_bookmark(cx))),
       );
 
-    // C: the view switch and the two dropdowns. `表格 / 文本` shows both options
-    // with the current one lit, instead of one button labelled with the mode.
+    // C: the table menu, the encoding dropdown and the theme. View mode and
+    // delimiter are both table presentation, so they live in one menu; its
+    // trigger names the presentation that is live now. It sits with the actions
+    // (left of the path) so the path lands close to the window's centre: the
+    // caption buttons on the right are far wider than the action cluster, and a
+    // right-side table menu would push the path visibly left.
     let table_mode = self.is_table_mode();
-    let mode_bg = cx.theme().background;
-    let segment = h_flex()
-      .h(px(24.))
-      .flex_shrink_0()
-      .rounded(px(4.))
-      .border_1()
-      .border_color(border)
-      .child(
-        div()
-          .id("view-table")
-          .test_support()
-          .h_full()
-          .flex_shrink_0()
-          .px(px(9.))
-          .flex()
-          .items_center()
-          .rounded(px(3.))
-          .text_size(px(11.5))
-          .when(table_mode, |this| this.bg(mode_bg).text_color(text))
-          .when(!table_mode, |this| this.text_color(muted))
-          .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| this.set_view_mode(ViewMode::Table, cx)),
-          )
-          .child("表格"),
-      )
-      .child(
-        div()
-          .id("view-text")
-          .test_support()
-          .h_full()
-          .flex_shrink_0()
-          .px(px(9.))
-          .flex()
-          .items_center()
-          .rounded(px(3.))
-          .text_size(px(11.5))
-          .when(!table_mode, |this| this.bg(mode_bg).text_color(text))
-          .when(table_mode, |this| this.text_color(muted))
-          .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| this.set_view_mode(ViewMode::Text, cx)),
-          )
-          .child("文本"),
-      );
-
-    let delimiter = self
-      .table()
-      .map(|table| delimiter_glyph(table.delimiter).into())
-      .unwrap_or_else(|| SharedString::from(","));
-    let delimiter_select = self.table().is_some().then(|| {
-      self.title_select("delimiter", Some("分隔符"), delimiter, TitleMenu::Delimiter, cx)
+    let table_label: SharedString = if table_mode { "表格".into() } else { "文本".into() };
+    let table_slot = has_table.then(|| {
+      h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .pl_1()
+        .child(self.title_select("table-menu", table_label, TitleMenu::Table, cx))
+        .into_any_element()
     });
     let encoding = self
       .active_tab()
       .map(|tab| tab.encoding.clone())
       .unwrap_or_else(|| SharedString::from("编码"));
-    let encoding_select = self.title_select("encoding", None, encoding, TitleMenu::Encoding, cx);
+    let encoding_select = self.title_select("encoding", encoding, TitleMenu::Encoding, cx);
 
-    let data = h_flex()
+    let settings = h_flex()
       .flex_shrink_0()
       .items_center()
       .gap(px(6.))
       .px_1p5()
-      .when(has_table, |this| this.child(segment))
-      .when_some(delimiter_select, |this, select| this.child(select))
       .child(encoding_select)
       .child(
         Button::new("theme")
@@ -575,10 +529,16 @@ impl PeekApp {
       .bg(cx.theme().title_bar)
       .border_b_1()
       .border_color(hairline)
-      .child(ident)
       .child(actions)
+      .when_some(table_slot, |this, slot| {
+        this
+          .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
+          .child(slot)
+      })
       .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
-      .child(data)
+      .child(path_band)
+      .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
+      .child(settings)
       .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().mx_1().bg(hairline))
       .child(window_buttons)
       .into_any_element()
@@ -589,13 +549,11 @@ impl PeekApp {
   fn title_select(
     &mut self,
     id: &'static str,
-    label: Option<&'static str>,
     value: SharedString,
     menu: TitleMenu,
     cx: &mut Context<Self>,
   ) -> AnyElement {
     let muted = cx.theme().muted_foreground;
-    let faint = muted.opacity(0.72);
     let text = cx.theme().foreground;
     let hover = cx.theme().list_hover;
     let mono = cx.theme().mono_font_family.clone();
@@ -619,9 +577,6 @@ impl PeekApp {
         MouseButton::Left,
         cx.listener(move |this, _, window, cx| this.toggle_title_menu(menu, window, cx)),
       )
-      .when_some(label, |this, label| {
-        this.child(div().text_size(px(11.)).text_color(faint).child(label))
-      })
       .child(
         div()
           .text_size(px(11.5))
@@ -679,9 +634,29 @@ impl PeekApp {
 
     let mut rows: Vec<AnyElement> = Vec::new();
     match menu {
-      TitleMenu::Delimiter => {
-        let active = self.table().map(|table| table.delimiter).unwrap_or(',');
+      TitleMenu::Table => {
+        let table_mode = self.is_table_mode();
+        rows.push(menu_heading("视图", label_color));
+        for (ix, (mode, name)) in [(ViewMode::Table, "表格"), (ViewMode::Text, "文本")]
+          .into_iter()
+          .enumerate()
+        {
+          rows.push(menu_row(
+            ("menu-view", ix),
+            SharedString::from(name),
+            None,
+            table_mode == (mode == ViewMode::Table),
+            cx,
+            cx.listener(move |this, _, window, cx| {
+              this.close_title_menu(window, cx);
+              this.set_view_mode(mode, cx);
+            }),
+          ));
+        }
+
+        rows.push(div().h(px(1.)).mx_1().my_1().bg(hairline).into_any_element());
         rows.push(menu_heading("分隔符", label_color));
+        let active = self.table().map(|table| table.delimiter).unwrap_or(',');
         for (ix, delimiter) in DELIMITERS.iter().copied().enumerate() {
           let on = delimiter == active;
           rows.push(menu_row(

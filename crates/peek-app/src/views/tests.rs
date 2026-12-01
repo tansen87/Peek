@@ -1589,6 +1589,18 @@ fn filtering_keeps_original_line_numbers_and_restores(cx: &mut TestAppContext) {
     app.filter_blocking(cx).expect("filter should succeed");
   });
 
+  // The filter row has no mode button, so its field starts at the strip's own
+  // left padding rather than being indented under the find row's mode button.
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  let field = cx.update(|window, _| window.find("filter-field").bounds());
+  assert_eq!(
+    field.origin.x,
+    px(12.),
+    "the filter field starts at the strip's left padding: {field:?}"
+  );
+
   app.update(&mut cx, |app, _| {
     assert_eq!(app.filter.as_ref().map(|filter| filter.total), Some(6));
     assert_eq!(app.list_len(), 3, "three rows kept");
@@ -1868,9 +1880,9 @@ fn clicking_a_table_row_number_picks_that_row(cx: &mut TestAppContext) {
   teardown(&mut cx);
 }
 
-/// The title bar is one row: the document on the left, then the actions, the two
-/// dropdowns and the window buttons — all inside 36px, with nothing spilling into
-/// the tab strip below it.
+/// The title bar is one row: six actions, the path centered in its drag band,
+/// the table menu, the encoding dropdown, the theme and the window buttons —
+/// all inside 36px, with nothing spilling into the tab strip below it.
 #[gpui_kit::test]
 fn the_title_bar_holds_everything_in_one_row(cx: &mut TestAppContext) {
   let dir = temp_dir();
@@ -1886,20 +1898,19 @@ fn the_title_bar_holds_everything_in_one_row(cx: &mut TestAppContext) {
   let row = |cx: &mut VisualTestContext, id: &'static str| {
     cx.update(|window, _| window.find(id).bounds())
   };
-  let ident = row(&mut cx, "title-ident");
+  let path_band = row(&mut cx, "title-path");
+  let path_text = row(&mut cx, "title-path-text");
   let open = row(&mut cx, "open");
   let bookmark = row(&mut cx, "bookmark");
-  let delimiter = row(&mut cx, "delimiter");
+  let table = row(&mut cx, "table-menu");
   let encoding = row(&mut cx, "encoding");
   let theme = row(&mut cx, "theme");
   let close = row(&mut cx, "win-close");
 
-  assert_eq!(ident.origin.x, px(0.), "the document starts at the window edge");
-  assert!(ident.size.width > px(300.), "the drag surface is the wide part");
   for (name, bounds) in [
     ("open", open),
     ("bookmark", bookmark),
-    ("delimiter", delimiter),
+    ("table-menu", table),
     ("encoding", encoding),
     ("theme", theme),
   ] {
@@ -1910,10 +1921,27 @@ fn the_title_bar_holds_everything_in_one_row(cx: &mut TestAppContext) {
   }
   assert_eq!(open.size.width, px(24.), "an action is one 24px target");
   assert_eq!(close.size.width, px(46.), "a caption button is 46 wide");
-  assert_eq!(delimiter.size.height, px(24.));
+  assert_eq!(table.size.height, px(24.));
   assert!(
-    delimiter.origin.x > bookmark.origin.x && encoding.origin.x > delimiter.origin.x,
-    "reading order: actions, then delimiter, then encoding"
+    path_band.origin.x > table.right() && path_band.right() < encoding.origin.x,
+    "the path band sits between the table menu and the encoding dropdown: {path_band:?} {table:?}"
+  );
+  assert!(
+    path_band.size.width > px(300.),
+    "the drag surface is the wide part: {path_band:?}"
+  );
+  let band_center = path_band.origin.x + path_band.size.width / 2.0;
+  let text_center = path_text.origin.x + path_text.size.width / 2.0;
+  assert!(
+    (f32::from(band_center) - f32::from(text_center)).abs() < 1.0,
+    "the path is centered in its band: band {path_band:?} text {path_text:?}"
+  );
+  assert!(
+    table.origin.x > bookmark.origin.x
+      && path_band.origin.x > table.origin.x
+      && encoding.origin.x > path_band.origin.x
+      && theme.origin.x > encoding.origin.x,
+    "reading order: actions, table menu, path, encoding, theme"
   );
   assert!(
     close.right() <= px(960.),
@@ -1922,10 +1950,10 @@ fn the_title_bar_holds_everything_in_one_row(cx: &mut TestAppContext) {
   teardown(&mut cx);
 }
 
-/// Picking a delimiter is a dropdown now: the list opens under its trigger, sits
-/// at least partly over the grid, and choosing an entry re-splits the table.
+/// The table menu holds the presentation and the delimiter: it opens under its
+/// trigger, sits over the grid, and choosing an entry re-splits the table.
 #[gpui_kit::test]
-fn the_delimiter_dropdown_rehangs_the_table(cx: &mut TestAppContext) {
+fn the_table_menu_rehangs_and_resplits_the_table(cx: &mut TestAppContext) {
   let dir = temp_dir();
   let path = dir.path().join("delim.csv");
   std::fs::write(&path, "id;city;amount\n1;上海;10\n2;杭州;20\n").unwrap();
@@ -1940,20 +1968,26 @@ fn the_delimiter_dropdown_rehangs_the_table(cx: &mut TestAppContext) {
     assert_eq!(app.table().expect("a table").delimiter, ';')
   });
 
-  cx.update(|window, cx| window.click("delimiter", cx));
+  cx.update(|window, cx| window.click("table-menu", cx));
   cx.update(|window, cx| {
     let _ = window.draw(cx);
   });
   app.update(&mut cx, |app, _| {
-    assert_eq!(app.title_menu, Some(TitleMenu::Delimiter), "the list is open")
+    assert_eq!(app.title_menu, Some(TitleMenu::Table), "the list is open")
   });
+  for ix in 0..2usize {
+    assert!(
+      cx.update(|window, _| window.try_find(("menu-view", ix)).is_some()),
+      "view entry {ix} is missing"
+    );
+  }
 
-  let trigger = cx.update(|window, _| window.find("delimiter").bounds());
+  let trigger = cx.update(|window, _| window.find("table-menu").bounds());
   let menu = cx.update(|window, _| window.find("title-menu").bounds());
   assert_eq!(menu.origin.x, trigger.origin.x, "the list hangs off its trigger");
   assert_eq!(menu.origin.y, px(TITLE_BAR_HEIGHT + 2.), "and under the row");
 
-  // "逗号" is the first entry; the semicolon table re-splits on it.
+  // "逗号" is the first delimiter; the semicolon table re-splits on it.
   cx.update(|window, cx| window.click(("menu-delimiter", 0usize), cx));
   cx.update(|window, cx| {
     let _ = window.draw(cx);
@@ -1963,6 +1997,39 @@ fn the_delimiter_dropdown_rehangs_the_table(cx: &mut TestAppContext) {
     assert_eq!(app.title_menu, None, "picking one closes the list");
     assert_eq!(app.status.as_ref(), "分隔符：逗号", "and says so");
   });
+  teardown(&mut cx);
+}
+
+/// The same menu is the only way between the table and the raw lines now.
+#[gpui_kit::test]
+fn the_table_menu_switches_between_table_and_text(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("view.csv");
+  std::fs::write(&path, "id,city\n1,上海\n2,杭州\n").unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  app.update(&mut cx, |app, _| assert!(app.is_table_mode()));
+
+  cx.update(|window, cx| window.click("table-menu", cx));
+  cx.update(|window, cx| window.click(("menu-view", 1usize), cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  app.update(&mut cx, |app, _| {
+    assert!(!app.is_table_mode(), "文本 picked from the menu");
+    assert_eq!(app.title_menu, None, "and the menu closed");
+  });
+
+  cx.update(|window, cx| window.click("table-menu", cx));
+  cx.update(|window, cx| window.click(("menu-view", 0usize), cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  app.update(&mut cx, |app, _| assert!(app.is_table_mode(), "表格 brings it back"));
   teardown(&mut cx);
 }
 
@@ -2019,13 +2086,13 @@ fn escape_closes_the_dropdown_before_the_strip(cx: &mut TestAppContext) {
   });
 
   cx.update(|window, cx| window.click("find", cx));
-  cx.update(|window, cx| window.click("delimiter", cx));
+  cx.update(|window, cx| window.click("table-menu", cx));
   cx.update(|window, cx| {
     let _ = window.draw(cx);
   });
   app.update(&mut cx, |app, _| {
     assert_eq!(app.panel, Panel::Find, "precondition: the strip is open");
-    assert_eq!(app.title_menu, Some(TitleMenu::Delimiter));
+    assert_eq!(app.title_menu, Some(TitleMenu::Table));
   });
 
   // The key table lives in `main.rs`, which this harness does not run, so the
@@ -2098,7 +2165,7 @@ fn picking_a_delimiter_does_not_press_the_cell_beneath_the_menu(cx: &mut TestApp
     let _ = window.draw(cx);
   });
 
-  cx.update(|window, cx| window.click("delimiter", cx));
+  cx.update(|window, cx| window.click("table-menu", cx));
   cx.update(|window, cx| {
     let _ = window.draw(cx);
   });
