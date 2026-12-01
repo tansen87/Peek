@@ -62,6 +62,12 @@ impl PeekApp {
   }
 
   pub fn close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    // `Esc` closes whatever is closest to the reader: a title-bar dropdown sits
+    // above the strip and above the grid, so it goes first.
+    if self.title_menu.is_some() {
+      self.close_title_menu(window, cx);
+      return;
+    }
     if self.panel == Panel::None {
       return;
     }

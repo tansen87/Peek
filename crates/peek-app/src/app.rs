@@ -139,6 +139,26 @@ pub enum Panel {
   Encoding,
 }
 
+/// The two dropdowns that live in the title bar. The window hides its own title
+/// bar, so these open as a deferred popup under their trigger instead of a
+/// dialog — one field is the whole state, and opening one closes the other.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TitleMenu {
+  Delimiter,
+  Encoding,
+}
+
+impl TitleMenu {
+  /// Slot in `title_anchors`. One per trigger, because both are measured on
+  /// every frame and only one of them is the popup's anchor.
+  pub fn index(self) -> usize {
+    match self {
+      TitleMenu::Delimiter => 0,
+      TitleMenu::Encoding => 1,
+    }
+  }
+}
+
 /// One column-filter result: which rows survived, and where their bytes start.
 ///
 /// The rows keep their original 0-based line numbers; `offsets` is what lets a
@@ -236,8 +256,16 @@ pub struct PeekApp {
   pub current_match: usize,
 
   pub panel: Panel,
+  /// Which title-bar dropdown is open, if any. The window draws its own title
+  /// bar (the system one is hidden), so the delimiter and encoding pickers are
+  /// popups anchored under their trigger rather than dialogs.
+  pub title_menu: Option<TitleMenu>,
+  /// Window-space bounds of each title-bar trigger, written during prepaint.
+  /// A popup has to sit under the thing that opened it, and GPUI gives a view no
+  /// other way to learn where its own child ended up.
+  pub title_anchors: [Option<Bounds<Pixels>>; 2],
   /// Grid presentation for the active tab. CSV files open in `Table`; the
-  /// toolbar switch is the escape hatch back to raw lines.
+  /// title bar's two-segment switch is the escape hatch back to raw lines.
   pub view_mode: ViewMode,
   /// Which list the bottom strip shows, and whether it is open at all.
   pub bottom_tab: BottomTab,
@@ -402,6 +430,8 @@ impl PeekApp {
       total_matches: 0,
       current_match: 0,
       panel: Panel::None,
+      title_menu: None,
+      title_anchors: [None, None],
       view_mode: ViewMode::Text,
       bottom_tab: BottomTab::Matches,
       bottom_open: false,
@@ -1035,15 +1065,25 @@ impl PeekApp {
   }
 
   pub fn toggle_view_mode(&mut self, cx: &mut Context<Self>) {
+    let next = match self.view_mode {
+      ViewMode::Table => ViewMode::Text,
+      ViewMode::Text => ViewMode::Table,
+    };
+    self.set_view_mode(next, cx);
+  }
+
+  /// Pick a presentation outright. The title bar is a two-segment switch, so it
+  /// says which one was clicked instead of leaving it to "the other one".
+  pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
     if self.table().is_none() {
       self.status = "这个文件没有可识别的列".into();
       cx.notify();
       return;
     }
-    self.view_mode = match self.view_mode {
-      ViewMode::Table => ViewMode::Text,
-      ViewMode::Text => ViewMode::Table,
-    };
+    if self.view_mode == mode {
+      return;
+    }
+    self.view_mode = mode;
     self.save_session_quiet(cx);
     cx.notify();
   }
@@ -1324,16 +1364,14 @@ impl PeekApp {
     }
   }
 
-  /// Cycle the delimiter; a manual choice wins over detection until the tab is
-  /// reopened.
-  pub fn cycle_delimiter(&mut self, cx: &mut Context<Self>) {
-    const ORDER: [char; 4] = [',', '\t', ';', '|'];
+  /// Pick a delimiter from the title bar; a manual choice wins over detection
+  /// until the tab is reopened.
+  pub fn set_delimiter(&mut self, next: char, window: &mut Window, cx: &mut Context<Self>) {
+    if self.table().map(|table| table.delimiter) == Some(next) {
+      self.close_title_menu(window, cx);
+      return;
+    }
     let Some(table) = self.table_mut() else { return };
-    let next = ORDER
-      .iter()
-      .position(|delimiter| *delimiter == table.delimiter)
-      .map(|ix| ORDER[(ix + 1) % ORDER.len()])
-      .unwrap_or(',');
     table.delimiter = next;
     table.selection = None;
     table.stats = None;
@@ -1345,9 +1383,62 @@ impl PeekApp {
       table.widths = columns.widths;
       table.numeric = columns.numeric;
       table.has_header = columns.has_header;
-      self.status = format!("分隔符：{}", delimiter_label(next)).into();
     }
+    // Said even when the new delimiter yields no table at all: the choice took
+    // effect, and the status bar is where the reader sees which one is live.
+    self.status = format!("分隔符：{}", delimiter_label(next)).into();
+    self.close_title_menu(window, cx);
+  }
+
+  /// Open one title-bar dropdown, or close it when it is the open one.
+  pub fn toggle_title_menu(
+    &mut self,
+    menu: TitleMenu,
+    window: &mut Window,
+    cx: &mut Context<Self>,
+  ) {
+    if self.title_menu == Some(menu) {
+      self.close_title_menu(window, cx);
+      return;
+    }
+    self.title_menu = Some(menu);
+    // The dropdown owns the keyboard while it is open. Without this the caret
+    // can sit in the find field, and `Esc` would be swallowed by that field's
+    // own binding instead of reaching `close_panel`.
+    self.focus_handle.focus(window, cx);
     cx.notify();
+  }
+
+  pub fn close_title_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    if self.title_menu.take().is_none() {
+      return;
+    }
+    // The dropdown took the keyboard; give it back to the grid, which is where
+    // a reader's next keystroke belongs.
+    self.focus_handle.focus(window, cx);
+    cx.notify();
+  }
+
+  /// The window title split into the folder chain and the file name.
+  ///
+  /// The path answers the question the tab cannot ("where is this file"), and
+  /// the two halves are styled apart, so a long path can give up its left end
+  /// while the file name stays readable.
+  pub fn title_path(&self) -> Option<(String, String)> {
+    let path = self.active_path()?;
+    let leaf = path
+      .file_name()
+      .map(|name| name.to_string_lossy().to_string())
+      .unwrap_or_else(|| path.display().to_string());
+    let chain = path
+      .parent()
+      .map(|parent| {
+        // A slash, not a chevron: this is still a path, and the separators are
+        // what the eye uses to find the folder it wants.
+        parent.display().to_string().replace('\\', "/")
+      })
+      .unwrap_or_default();
+    Some((chain, leaf))
   }
 
   /// Run the filter in the strip. Empty input restores the full file; a scan

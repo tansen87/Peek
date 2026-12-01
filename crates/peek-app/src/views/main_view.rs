@@ -17,12 +17,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode, ScrollableElement as _};
+use gpui_kit::assets::IconName as UiIcon;
+use gpui_kit::component::Icon;
 use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::base::SelectableText;
 use gpui_kit::base::input::Copy as CopyText;
 use gpui_kit::*;
 
-use crate::app::{Panel, PeekApp};
+use crate::app::{Panel, PeekApp, TitleMenu, ViewMode};
 use crate::theme;
 
 /// One row, in pixels. Every height in the grid derives from it, so the gutter
@@ -39,9 +41,139 @@ const MARK_LANE: f32 = 16.0;
 const RESULT_ROWS: usize = 6;
 /// The strip's header row: tabs and the close button.
 const RESULTS_HEADER: f32 = 28.0;
+/// The title bar's height. The window's own title bar is hidden, so this is the
+/// whole top of the frame: tall enough for a 24px control with air around it,
+/// and the same 36px Windows uses for its caption buttons.
+pub const TITLE_BAR_HEIGHT: f32 = 36.0;
 /// How tall the strip is when it first appears.
 fn results_default_height() -> Pixels {
   px(RESULTS_HEADER + RESULT_ROWS as f32 * ROW_HEIGHT)
+}
+
+/// The four delimiters the table can be split on, in the order the menu lists
+/// them.
+const DELIMITERS: [char; 4] = [',', '\t', ';', '|'];
+
+/// The encodings offered in the title bar's menu. The full list is nineteen
+/// long and lives in the dialog behind "更多编码…", which can be searched.
+const COMMON_ENCODINGS: [(&str, &str); 6] = [
+  ("UTF-8", "UTF-8"),
+  ("UTF-16LE", "UTF-16LE"),
+  ("UTF-16BE", "UTF-16BE"),
+  ("GBK", "简体中文 (GBK)"),
+  ("GB18030", "简体中文 (GB18030)"),
+  ("BIG5", "繁体中文 (BIG5)"),
+];
+
+/// What the title bar prints for a delimiter: the character itself, with a tab
+/// spelled out because it has no visible form.
+fn delimiter_glyph(delimiter: char) -> &'static str {
+  match delimiter {
+    ',' => ",",
+    '\t' => "\\t",
+    ';' => ";",
+    '|' => "|",
+    _ => "?",
+  }
+}
+
+/// One of the three window buttons: a caption-button hitbox for the platform,
+/// plus the handler that runs when the platform does not route non-client hit
+/// tests (only Windows is verified).
+fn window_button(
+  id: &'static str,
+  icon: UiIcon,
+  area: WindowControlArea,
+  danger: bool,
+  cx: &App,
+  handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+  let muted = cx.theme().muted_foreground;
+  let text = cx.theme().foreground;
+  // The close button turns red, the way every Windows title bar does. Both
+  // colours come from the palette: a literal here would be the one hex value in
+  // the whole view layer.
+  let (hover_bg, hover_fg) = if danger {
+    (cx.theme().danger, cx.theme().danger_foreground)
+  } else {
+    (cx.theme().list_hover, text)
+  };
+  div()
+    .id(id)
+    .test_support()
+    .window_control_area(area)
+    .w(px(46.))
+    .h_full()
+    .flex()
+    .items_center()
+    .justify_center()
+    .text_color(muted)
+    .hover(move |this| this.bg(hover_bg).text_color(hover_fg))
+    .on_mouse_down(MouseButton::Left, handler)
+    .child(Icon::new(icon).size(px(12.)))
+    .into_any_element()
+}
+
+/// The small grey title above a dropdown's items.
+fn menu_heading(label: &'static str, color: Hsla) -> AnyElement {
+  div()
+    .px(px(8.))
+    .pt(px(6.))
+    .pb(px(3.))
+    .text_size(px(10.5))
+    .text_color(color)
+    .child(label)
+    .into_any_element()
+}
+
+/// One row inside a dropdown: check, label, optional monospace value, and what
+/// picking it does.
+fn menu_row(
+  id: impl Into<ElementId>,
+  label: SharedString,
+  value: Option<SharedString>,
+  checked: bool,
+  cx: &App,
+  handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+  let text = cx.theme().foreground;
+  let muted = cx.theme().muted_foreground;
+  let accent = cx.theme().warning;
+  let hover = cx.theme().list_hover;
+  let mono = cx.theme().mono_font_family.clone();
+  div()
+    .id(id)
+    .test_support()
+    .h(px(28.))
+    .px(px(8.))
+    .rounded(px(4.))
+    .flex()
+    .items_center()
+    .gap(px(8.))
+    .hover(move |this| this.bg(hover))
+    .child(
+      div()
+        .w(px(12.))
+        .flex_shrink_0()
+        .flex()
+        .justify_center()
+        .when(checked, |this| {
+          this.child(Icon::new(UiIcon::Check).size(px(12.)).text_color(accent))
+        }),
+    )
+    .child(div().text_size(px(12.)).text_color(text).child(label))
+    .when_some(value, |this, value| {
+      this.child(
+        div()
+          .ml_auto()
+          .text_size(px(11.5))
+          .font_family(mono)
+          .text_color(muted)
+          .child(value),
+      )
+    })
+    .on_mouse_down(MouseButton::Left, handler)
+    .into_any_element()
 }
 
 impl PeekApp {
@@ -137,40 +269,136 @@ impl PeekApp {
           this.open_path(path.clone(), window, cx);
         }
       }))
-      .child(self.toolbar(window, cx))
+      .child(self.title_bar(window, cx))
       .child(self.tab_strip(window, cx))
       .when_some(strip, |this, bar| this.child(bar))
       .child(self.body(window, cx))
       .child(self.status_bar(window, cx))
+      // A dropdown is drawn after everything else, in window coordinates: the
+      // scrim catches the next click, the popup hangs under its trigger. Both are
+      // absolute children of the root, so the later one paints on top.
+      .when(self.title_menu.is_some(), |this| {
+        this.child(
+          div()
+            .id("title-menu-scrim")
+            .absolute()
+            .top(px(TITLE_BAR_HEIGHT))
+            .left(px(0.))
+            .right(px(0.))
+            .bottom(px(0.))
+            .on_mouse_down(
+              MouseButton::Left,
+              cx.listener(|this, _, window, cx| this.close_title_menu(window, cx)),
+            ),
+        )
+      })
+      .when_some(self.title_menu, |this, menu| {
+        this.child(self.title_popup(menu, cx))
+      })
       .into_any_element()
   }
 
-  fn toolbar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+  /// The window's own title bar.
+  ///
+  /// The system title bar is hidden (`WindowOptions::titlebar.appears_transparent`),
+  /// so this single row is all of the chrome above the tabs: the document, its
+  /// actions, the two dropdowns and the window buttons. It replaces what used to
+  /// be two rows — a system title repeating the tab's file name, and a toolbar of
+  /// five equal text buttons.
+  ///
+  /// The document block is also the drag surface: Windows routes presses on a
+  /// `WindowControlArea::Drag` hitbox to `WM_NCHITTEST`/`HTCAPTION`, which is
+  /// what makes dragging and double-click-to-maximize work with no code here.
+  fn title_bar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
     let has_doc = self.has_document();
+    let has_table = self.table().is_some();
     let is_dark = cx.theme().mode.is_dark();
+    let hairline = theme::hairline(cx);
+    let muted = cx.theme().muted_foreground;
+    let faint = muted.opacity(0.72);
+    let text = cx.theme().foreground;
+    let border = cx.theme().border;
 
-    h_flex()
-      .h(px(32.))
-      .px_2()
-      .gap_1()
+    // A: the document. `title_path` splits the folder chain from the file name so
+    // the chain can ellipsize while the name stays legible.
+    let (chain, leaf) = match self.title_path() {
+      Some((chain, leaf)) => (Some(chain), leaf),
+      None => (None, String::from("拖入文件，或按 Ctrl+O 打开")),
+    };
+    let empty = chain.is_none();
+    let path = h_flex()
+      .min_w_0()
+      .flex_1()
       .items_center()
-      .bg(cx.theme().title_bar)
-      .border_b_1()
-      .border_color(theme::hairline(cx))
+      .gap(px(0.))
+      .when_some(chain, |this, chain| {
+        this.child(
+          div()
+            .min_w_0()
+            .flex_shrink(999.)
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_size(px(12.))
+            .text_color(muted)
+            .child(SharedString::from(chain)),
+        )
+        .child(div().flex_shrink_0().text_size(px(12.)).text_color(faint).child("/"))
+      })
+      .child(
+        div()
+          .min_w_0()
+          .flex_shrink(1.)
+          .overflow_hidden()
+          .whitespace_nowrap()
+          .text_ellipsis()
+          .text_size(px(12.))
+          .text_color(if empty { muted } else { text })
+          .child(SharedString::from(leaf)),
+      );
+
+    let ident = h_flex()
+      .id("title-ident")
+      .test_support()
+      .window_control_area(WindowControlArea::Drag)
+      .h_full()
+      .flex_1()
+      .min_w_0()
+      .items_center()
+      .gap_2()
+      .pl_2p5()
+      .child(
+        div()
+          .flex_shrink_0()
+          .text_size(px(11.5))
+          .font_weight(FontWeight::MEDIUM)
+          .text_color(text.opacity(0.72))
+          .child("Peek"),
+      )
+      .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
+      .child(path);
+
+    // B: the document actions. Icons only — the tooltip carries the word and its
+    // keycap, which is the whole point for a keyboard-first reader.
+    let actions = h_flex()
+      .flex_shrink_0()
+      .items_center()
+      .gap(px(2.))
+      .px_1()
       .child(
         Button::new("open")
           .ghost()
           .small()
-          .label("打开")
-          .tooltip("Ctrl+O")
+          .icon(UiIcon::FolderOpen)
+          .tooltip("打开 · Ctrl+O")
           .on_click(cx.listener(|this, _, window, cx| this.pick_file(window, cx))),
       )
       .child(
         Button::new("find")
           .ghost()
           .small()
-          .label("查找")
-          .tooltip("Ctrl+F")
+          .icon(UiIcon::Search)
+          .tooltip("查找 · Ctrl+F")
           .disabled(!has_doc)
           .on_click(cx.listener(|this, _, window, cx| {
             this.toggle_panel(Panel::Find, window, cx)
@@ -180,8 +408,8 @@ impl PeekApp {
         Button::new("replace")
           .ghost()
           .small()
-          .label("替换")
-          .tooltip("Ctrl+H")
+          .icon(UiIcon::ArrowLeftRight)
+          .tooltip("替换 · Ctrl+H")
           .disabled(!has_doc)
           .on_click(cx.listener(|this, _, window, cx| {
             this.toggle_panel(Panel::Replace, window, cx)
@@ -191,8 +419,8 @@ impl PeekApp {
         Button::new("goto")
           .ghost()
           .small()
-          .label("跳转")
-          .tooltip("Ctrl+G")
+          .icon(UiIcon::CornerDownRight)
+          .tooltip("跳到行 · Ctrl+G")
           .disabled(!has_doc)
           .on_click(cx.listener(|this, _, window, cx| {
             this.toggle_panel(Panel::Goto, window, cx)
@@ -202,59 +430,313 @@ impl PeekApp {
         Button::new("filter")
           .ghost()
           .small()
-          .label("筛选")
-          .tooltip("Ctrl+L")
-          .disabled(!has_doc || self.table().is_none())
+          .icon(UiIcon::Funnel)
+          .tooltip("列筛选 · Ctrl+L")
+          .disabled(!has_doc || !has_table)
           .on_click(cx.listener(|this, _, window, cx| {
             this.toggle_panel(Panel::Filter, window, cx)
           })),
       )
-      .when_some(self.table().map(|table| table.delimiter), |this, delimiter| {
-        this.child(
-          Button::new("delimiter")
-            .ghost()
-            .small()
-            .label(crate::app::delimiter_label(delimiter))
-            .tooltip("切换分隔符")
-            .on_click(cx.listener(|this, _, _, cx| this.cycle_delimiter(cx))),
-        )
-        .child(
-          Button::new("view-mode")
-            .ghost()
-            .small()
-            .label(if self.is_table_mode() { "表格" } else { "文本" })
-            .tooltip("表格 / 文本（Ctrl+Shift+T）")
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_view_mode(cx))),
-        )
-      })
-      .child(div().flex_1())
       .child(
-        Button::new("encoding")
+        Button::new("bookmark")
           .ghost()
           .small()
-          .label(
-            self
-              .active_tab()
-              .map(|t| t.encoding.clone())
-              .unwrap_or_else(|| SharedString::from("编码")),
-          )
-          .tooltip("用其它编码重新打开")
+          .icon(UiIcon::Bookmark)
+          .tooltip("标记这一行 · Alt+M")
           .disabled(!has_doc)
-          .on_click(cx.listener(|this, _, window, cx| {
-            this.toggle_panel(Panel::Encoding, window, cx)
-          })),
+          .on_click(cx.listener(|this, _, _, cx| this.toggle_bookmark(cx))),
+      );
+
+    // C: the view switch and the two dropdowns. `表格 / 文本` shows both options
+    // with the current one lit, instead of one button labelled with the mode.
+    let table_mode = self.is_table_mode();
+    let mode_bg = cx.theme().background;
+    let segment = h_flex()
+      .h(px(24.))
+      .flex_shrink_0()
+      .rounded(px(4.))
+      .border_1()
+      .border_color(border)
+      .child(
+        div()
+          .id("view-table")
+          .test_support()
+          .h_full()
+          .flex_shrink_0()
+          .px(px(9.))
+          .flex()
+          .items_center()
+          .rounded(px(3.))
+          .text_size(px(11.5))
+          .when(table_mode, |this| this.bg(mode_bg).text_color(text))
+          .when(!table_mode, |this| this.text_color(muted))
+          .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.set_view_mode(ViewMode::Table, cx)),
+          )
+          .child("表格"),
       )
+      .child(
+        div()
+          .id("view-text")
+          .test_support()
+          .h_full()
+          .flex_shrink_0()
+          .px(px(9.))
+          .flex()
+          .items_center()
+          .rounded(px(3.))
+          .text_size(px(11.5))
+          .when(!table_mode, |this| this.bg(mode_bg).text_color(text))
+          .when(table_mode, |this| this.text_color(muted))
+          .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.set_view_mode(ViewMode::Text, cx)),
+          )
+          .child("文本"),
+      );
+
+    let delimiter = self
+      .table()
+      .map(|table| delimiter_glyph(table.delimiter).into())
+      .unwrap_or_else(|| SharedString::from(","));
+    let delimiter_select = self.table().is_some().then(|| {
+      self.title_select("delimiter", Some("分隔符"), delimiter, TitleMenu::Delimiter, cx)
+    });
+    let encoding = self
+      .active_tab()
+      .map(|tab| tab.encoding.clone())
+      .unwrap_or_else(|| SharedString::from("编码"));
+    let encoding_select = self.title_select("encoding", None, encoding, TitleMenu::Encoding, cx);
+
+    let data = h_flex()
+      .flex_shrink_0()
+      .items_center()
+      .gap(px(6.))
+      .px_1p5()
+      .when(has_table, |this| this.child(segment))
+      .when_some(delimiter_select, |this, select| this.child(select))
+      .child(encoding_select)
       .child(
         Button::new("theme")
           .ghost()
           .small()
-          .icon(if is_dark { IconName::Sun } else { IconName::Moon })
-          .tooltip(if is_dark { "Ctrl+T" } else { "Ctrl+T" })
+          .icon(if is_dark { UiIcon::Sun } else { UiIcon::Moon })
+          .tooltip("切换主题 · Ctrl+T")
           .on_click(cx.listener(|_, _, _, cx| {
             theme::toggle(cx);
             cx.notify();
           })),
+      );
+
+    // D: the window buttons. The hitbox is what Windows turns into the caption
+    // buttons; the click handler is the fallback for a platform that does not
+    // route non-client hit tests, so exactly one of the two ever runs.
+    let window_buttons = h_flex()
+      .flex_shrink_0()
+      .h_full()
+      .items_center()
+      .child(window_button(
+        "win-min",
+        UiIcon::Minus,
+        WindowControlArea::Min,
+        false,
+        cx,
+        cx.listener(|_, _, window, _| window.minimize_window()),
+      ))
+      .child(window_button(
+        "win-max",
+        UiIcon::Square,
+        WindowControlArea::Max,
+        false,
+        cx,
+        cx.listener(|_, _, window, _| window.zoom_window()),
+      ))
+      .child(window_button(
+        "win-close",
+        UiIcon::Close,
+        WindowControlArea::Close,
+        true,
+        cx,
+        cx.listener(|_, _, window, cx| {
+          let view = cx.entity();
+          crate::platform::close_to_tray(&view, window, cx)
+        }),
+      ));
+
+    h_flex()
+      .h(px(TITLE_BAR_HEIGHT))
+      .w_full()
+      .items_center()
+      .bg(cx.theme().title_bar)
+      .border_b_1()
+      .border_color(hairline)
+      .child(ident)
+      .child(actions)
+      .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(hairline))
+      .child(data)
+      .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().mx_1().bg(hairline))
+      .child(window_buttons)
+      .into_any_element()
+  }
+
+  /// One title-bar dropdown trigger. The menu is a `deferred` child anchored to
+  /// this trigger, so it paints over the grid rather than under it.
+  fn title_select(
+    &mut self,
+    id: &'static str,
+    label: Option<&'static str>,
+    value: SharedString,
+    menu: TitleMenu,
+    cx: &mut Context<Self>,
+  ) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let faint = muted.opacity(0.72);
+    let text = cx.theme().foreground;
+    let hover = cx.theme().list_hover;
+    let mono = cx.theme().mono_font_family.clone();
+    let open = self.title_menu == Some(menu);
+    let slot = menu.index();
+    let weak = cx.entity().downgrade();
+
+    div()
+      .id(id)
+      .test_support()
+      .h(px(24.))
+      .flex_shrink_0()
+      .px(px(6.))
+      .rounded(px(4.))
+      .flex()
+      .items_center()
+      .gap(px(4.))
+      .when(open, |this| this.bg(hover))
+      .when(!open, |this| this.hover(move |this| this.bg(hover)))
+      .on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |this, _, window, cx| this.toggle_title_menu(menu, window, cx)),
       )
+      .when_some(label, |this, label| {
+        this.child(div().text_size(px(11.)).text_color(faint).child(label))
+      })
+      .child(
+        div()
+          .text_size(px(11.5))
+          .font_family(mono)
+          .text_color(text)
+          .child(value),
+      )
+      .child(div().flex().items_center().text_color(muted).child(
+        Icon::new(UiIcon::ChevronDown).size(px(12.)),
+      ))
+      // Remember where this trigger sits, so the popup can hang under it. Paint
+      // runs every frame; the write is skipped unless the box actually moved,
+      // which is what keeps it from re-entering the frame loop.
+      .child(
+        canvas(
+          move |bounds, _, cx| {
+            let Some(app) = weak.upgrade() else { return };
+            let moved = app.read(cx).title_anchors[slot] != Some(bounds);
+            if moved {
+              app.update(cx, |app, cx| {
+                app.title_anchors[slot] = Some(bounds);
+                cx.notify();
+              });
+            }
+          },
+          |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0(),
+      )
+      .into_any_element()
+  }
+
+  /// The open dropdown, hanging under the trigger it belongs to.
+  fn title_popup(&mut self, menu: TitleMenu, cx: &mut Context<Self>) -> AnyElement {
+    let anchor = self.title_anchors[menu.index()]
+      .map(|bounds| bounds.origin.x)
+      .unwrap_or(px(8.));
+    div()
+      .id("title-popup")
+      .test_support()
+      .absolute()
+      .left(anchor)
+      .top(px(TITLE_BAR_HEIGHT + 2.))
+      .child(self.title_menu_body(menu, cx))
+      .into_any_element()
+  }
+
+  /// The open dropdown, anchored below its trigger.
+  fn title_menu_body(&mut self, menu: TitleMenu, cx: &mut Context<Self>) -> AnyElement {
+    let bg = cx.theme().popover;
+    let border = cx.theme().border;
+    let hairline = theme::hairline(cx);
+    let label_color = cx.theme().muted_foreground;
+
+    let mut rows: Vec<AnyElement> = Vec::new();
+    match menu {
+      TitleMenu::Delimiter => {
+        let active = self.table().map(|table| table.delimiter).unwrap_or(',');
+        rows.push(menu_heading("分隔符", label_color));
+        for (ix, delimiter) in DELIMITERS.iter().copied().enumerate() {
+          let on = delimiter == active;
+          rows.push(menu_row(
+            ("menu-delimiter", ix),
+            SharedString::from(crate::app::delimiter_label(delimiter)),
+            Some(SharedString::from(delimiter_glyph(delimiter))),
+            on,
+            cx,
+            cx.listener(move |this, _, window, cx| this.set_delimiter(delimiter, window, cx)),
+          ));
+        }
+      }
+      TitleMenu::Encoding => {
+        let active = self
+          .active_tab()
+          .map(|tab| tab.encoding.to_string())
+          .unwrap_or_default();
+        rows.push(menu_heading("编码", label_color));
+        for (ix, (value, name)) in COMMON_ENCODINGS.iter().enumerate() {
+          let on = *value == active;
+          let picked: SharedString = (*value).into();
+          rows.push(menu_row(
+            ("menu-encoding", ix),
+            SharedString::from(*name),
+            None,
+            on,
+            cx,
+            cx.listener(move |this, _, window, cx| {
+              this.close_title_menu(window, cx);
+              this.apply_encoding(picked.clone(), window, cx);
+            }),
+          ));
+        }
+        rows.push(div().h(px(1.)).mx_1().my_1().bg(hairline).into_any_element());
+        rows.push(menu_row(
+          ("menu-encoding", COMMON_ENCODINGS.len()),
+          SharedString::from("更多编码…"),
+          None,
+          false,
+          cx,
+          cx.listener(|this, _, window, cx| {
+            this.close_title_menu(window, cx);
+            this.toggle_panel(Panel::Encoding, window, cx);
+          }),
+        ));
+      }
+    }
+
+    v_flex()
+      .id("title-menu")
+      .test_support()
+      .min_w(px(132.))
+      .p(px(4.))
+      .bg(bg)
+      .border_1()
+      .border_color(border)
+      .rounded(px(6.))
+      .shadow_lg()
+      .children(rows)
       .into_any_element()
   }
 
@@ -1531,15 +2013,10 @@ impl PeekApp {
       })
       .when_some(self.active_tab(), |this, tab| {
         let size_text = tab.size_text.clone();
-        let encoding = tab.encoding.clone();
         let lines = tab.line_count;
+        // The encoding lives in the title bar now, where it is always visible
+        // and editable; repeating it here would be a second, dead copy.
         this.child(
-          Label::new(encoding)
-            .text_xs()
-            .font_family(mono.clone())
-            .text_color(muted),
-        )
-        .child(
           Label::new(size_text)
             .text_xs()
             .font_family(mono.clone())

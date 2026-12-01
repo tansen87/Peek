@@ -24,7 +24,7 @@ fn main() {
     .init();
 
   gpui_kit::application()
-    .with_assets(gpui_kit::assets::Assets)
+    .with_assets(peek::assets::Assets)
     // Closing the window hides it; only the tray's Quit (or `cx.quit()`)
     // ends the process, which matches the Tauri build's `prevent_close`.
     .with_quit_mode(QuitMode::Explicit)
@@ -62,8 +62,14 @@ fn main() {
           // because a log line is longer than a dialog, and shrinks no further
           // than the point where the gutter and the toolbar both still fit.
           window_min_size: Some(size(px(560.), px(400.))),
+          // The app draws its own title bar (see `title_bar` in main_view):
+          // `appears_transparent` makes the Windows backend skip the
+          // non-client title area, which is one 36px row for the document, the
+          // actions, the two dropdowns and the window buttons. The frame stays,
+          // so the edges still resize the window.
           titlebar: Some(TitlebarOptions {
             title: Some("Peek".into()),
+            appears_transparent: true,
             ..Default::default()
           }),
           app_id: Some("com.tansen.peek".into()),

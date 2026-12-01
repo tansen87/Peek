@@ -19,6 +19,7 @@ use gpui_kit::*;
 
 pub mod actions;
 pub mod app;
+pub mod assets;
 pub mod csv;
 pub mod platform;
 pub mod session;

@@ -17,14 +17,7 @@ pub fn boot(handle: AnyWindowHandle, view: Entity<PeekApp>, cx: &mut App) {
   let view_for_close = view.clone();
   let _ = handle.update(cx, |_, window, cx| {
     window.on_window_should_close(cx, move |window, cx| {
-      // Hiding is the last moment the app is guaranteed a frame; remember the
-      // workspace before the window goes away.
-      let _ = view_for_close.update(cx, |app, _| app.save_session_now());
-      window::hide_window(window);
-      window.push_notification(
-        Notification::info("Peek 仍在后台运行，可从托盘图标恢复"),
-        cx,
-      );
+      close_to_tray(&view_for_close, window, cx);
       false
     });
   });
@@ -59,6 +52,23 @@ pub fn boot(handle: AnyWindowHandle, view: Entity<PeekApp>, cx: &mut App) {
       cx.notify();
     });
   }
+}
+
+/// Remember the workspace and hide the window instead of quitting.
+///
+/// This is what the system close button does, and the title bar's own close
+/// button calls it too: on Windows the caption hitbox arrives through
+/// `on_window_should_close`, on a platform that does not route non-client hit
+/// tests the click lands on the button instead, so exactly one of the two runs.
+pub fn close_to_tray(view: &Entity<PeekApp>, window: &mut Window, cx: &mut App) {
+  // Hiding is the last moment the app is guaranteed a frame; remember the
+  // workspace before the window goes away.
+  let _ = view.update(cx, |app, _| app.save_session_now());
+  window::hide_window(window);
+  window.push_notification(
+    Notification::info("Peek 仍在后台运行，可从托盘图标恢复"),
+    cx,
+  );
 }
 
 /// Consume the startup path, if any, once the view is rendered.

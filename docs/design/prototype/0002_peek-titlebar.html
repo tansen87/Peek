@@ -1,0 +1,874 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Peek 标题栏与菜单栏合并原型</title>
+<style>
+  /* Tokens mirror crates/peek-app/src/theme.rs: ink-tinted neutrals, one amber
+     accent, mono for anything measured. The chrome is quiet so the bytes win. */
+  :root {
+    --base:#fdfcfa; --sunken:#f7f5f1; --hover:#efece6; --active:#e3ded6;
+    --text:#141311; --muted:#6e675c; --faint:#9a9388;
+    --hairline:rgba(20,19,17,.08); --border:#d2ccc1; --col-line:rgba(20,19,17,.06);
+    --accent:#b45d00; --accent-fg:#fdfcfa;
+    --danger:#a83d2e; --success:#4a773c;
+    --sel:rgba(180,93,0,.16); --sel-line:#b45d00;
+    --line-wash:rgba(180,93,0,.10);
+    --track:rgba(20,19,17,.06); --bar:rgba(180,93,0,.55);
+    --backdrop:#e8e4dc; --shadow:0 22px 56px rgba(20,19,17,.18);
+    --mono:"Cascadia Mono",Consolas,"JetBrains Mono",monospace;
+    --ui:"Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;
+    --note:#b04a38; --seg-on:var(--base);
+  }
+  body[data-theme="dark"] {
+    --base:#141311; --sunken:#1b1916; --hover:#22201c; --active:#2a2722;
+    --text:#ece8e1; --muted:#9a9388; --faint:#6b655c;
+    --hairline:rgba(236,232,225,.10); --border:#2a2722; --col-line:rgba(236,232,225,.07);
+    --accent:#e89b3c; --accent-fg:#141311;
+    --danger:#c95a4a; --success:#6e9e5c;
+    --sel:rgba(232,155,60,.18); --sel-line:#e89b3c;
+    --line-wash:rgba(232,155,60,.10);
+    --track:rgba(236,232,225,.07); --bar:rgba(232,155,60,.55);
+    --backdrop:#26231f; --shadow:0 22px 56px rgba(0,0,0,.45);
+    --note:#d98974; --seg-on:#2a2722;
+  }
+
+  * { box-sizing:border-box; }
+  html, body { margin:0; }
+  body { background:var(--backdrop); font-family:var(--ui); color:var(--text);
+         -webkit-font-smoothing:antialiased; }
+  svg { flex:none; }
+  button { appearance:none; border:0; background:transparent; color:inherit;
+           font:inherit; padding:0; cursor:pointer; }
+
+  /* ---------- page ---------- */
+  .page { max-width:1400px; margin:0 auto; padding:28px 32px 64px; }
+  .page h1 { margin:0; font-size:15px; font-weight:600; letter-spacing:0; }
+  .page .sub { margin:6px 0 0; font-size:12.5px; line-height:1.7; color:var(--muted); max-width:760px; }
+  .page h2 { margin:36px 0 12px; font-size:12px; font-weight:500; color:var(--muted); }
+  .page h2 .n { font-family:var(--mono); color:var(--faint); margin-right:8px; }
+
+  .proto-controls { display:flex; align-items:center; gap:4px; margin:20px 0 18px;
+                    font-size:12px; color:var(--muted); }
+  .proto-controls .pc-label { margin-right:4px; color:var(--faint); font-size:11px; }
+  .proto-controls button { font-size:12px; padding:4px 9px; border-radius:4px; color:var(--muted); }
+  .proto-controls button:hover { background:var(--hover); color:var(--text); }
+  .proto-controls button[aria-pressed="true"] { color:var(--text); box-shadow:inset 0 -1.5px 0 var(--accent); }
+  .proto-controls .sep { width:1px; height:14px; background:var(--border); margin:0 10px; }
+
+  .stage { display:flex; flex-direction:column; gap:20px; }
+  .window { background:var(--base); border-radius:8px; box-shadow:var(--shadow);
+            border:1px solid var(--hairline); overflow:hidden; display:flex; flex-direction:column;
+            align-self:center; }
+  .window.main { width:1280px; height:760px; }
+  .window.narrow { width:660px; height:520px; }
+  .caption { font-size:11px; color:var(--faint); font-family:var(--mono); padding-left:2px; }
+  .caption b { font-weight:500; color:var(--muted); font-family:var(--ui); font-size:11.5px; }
+
+  /* ---------- comparison ---------- */
+  .cmp { display:flex; flex-direction:column; gap:14px; }
+  .cmp-item { display:flex; flex-direction:column; gap:6px; }
+  .cmp-head { display:flex; align-items:baseline; gap:8px; font-size:11.5px; color:var(--muted); }
+  .cmp-head .tag { font-family:var(--mono); font-size:10.5px; color:var(--faint); }
+  .cmp-head .num { font-family:var(--mono); font-size:10.5px; color:var(--note); }
+
+  /* system title bar, approximated: Windows draws this, the app does not own it */
+  .sysbar { height:32px; display:flex; align-items:stretch; background:#f3f3f3;
+            border:1px solid var(--hairline); border-bottom:0; border-radius:8px 8px 0 0;
+            overflow:hidden; }
+  .sysbar .t { flex:1; display:flex; align-items:center; padding-left:10px; font-size:12px;
+               color:#3a3630; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .sysbar .sb { width:46px; display:grid; place-items:center; color:#3a3630; }
+  .sysbar .sb.close:hover { background:#c42b1c; color:#fff; }
+
+  .oldbar { height:32px; display:flex; align-items:center; gap:2px; padding:0 8px;
+            background:var(--sunken); border:1px solid var(--hairline); border-radius:0 0 8px 8px; }
+  .oldbar .tb2 { font-size:12px; height:24px; padding:0 8px; border-radius:4px; color:var(--text);
+                 display:inline-flex; align-items:center; }
+  .oldbar .tb2:hover { background:var(--hover); }
+  .oldbar .tb2.quiet { color:var(--muted); }
+  .oldbar .grow { flex:1; }
+
+  /* ---------- the merged title row ---------- */
+  .tbar { height:36px; flex:none; display:flex; align-items:stretch;
+          background:var(--sunken); border-bottom:1px solid var(--hairline); }
+  .ident { flex:1; min-width:0; display:flex; align-items:center; padding-left:10px; gap:8px; }
+  .brand { font-size:11.5px; font-weight:500; color:var(--text); opacity:.72; letter-spacing:0;
+           white-space:nowrap; }
+  .vsep { width:1px; height:16px; background:var(--hairline); flex:none; }
+  /* The whole ident block is the window's drag surface; the path inside it
+     ellipsizes rather than pushing the actions off the row. */
+  .path { display:flex; align-items:center; gap:5px; min-width:0; font-size:12px; }
+  .path .crumbs { flex:0 999 auto; min-width:5.5ch; color:var(--muted); white-space:nowrap;
+                  overflow:hidden; text-overflow:ellipsis; }
+  .path .crumbs .sl { color:var(--faint); font-size:11px; padding:0 5px; }
+  .path .leaf { flex:1 1 auto; min-width:0; color:var(--text); white-space:nowrap;
+                overflow:hidden; text-overflow:ellipsis; }
+
+  .acts { display:flex; align-items:center; gap:2px; flex:none; padding-right:6px; }
+  .tb { width:28px; height:28px; border-radius:4px; display:grid; place-items:center;
+        color:var(--muted); position:relative; }
+  .tb:hover { background:var(--hover); color:var(--text); }
+  .tb.on { background:var(--active); color:var(--text); }
+  .tb[aria-disabled="true"] { color:var(--faint); opacity:.55; }
+
+  .data { display:flex; align-items:center; gap:6px; flex:none; padding:0 6px; }
+  .seg { display:flex; height:24px; border:1px solid var(--border); border-radius:4px;
+         overflow:hidden; background:transparent; }
+  .seg button { height:22px; padding:0 9px; font-size:11.5px; color:var(--muted);
+                display:flex; align-items:center; }
+  .seg button:hover { color:var(--text); }
+  .seg button.on { background:var(--seg-on); color:var(--text); }
+  .seg.one { width:28px; justify-content:center; }
+  .seg.one button { padding:0; width:26px; justify-content:center; }
+
+  /* Selects: a quiet chip with a caret. The caret is the whole difference from
+     the old labelled button — it says "this opens a list" before you click. */
+  .sel { height:24px; padding:0 4px 0 6px; border-radius:4px; display:flex; align-items:center; gap:4px;
+         color:var(--muted); font-size:11.5px; white-space:nowrap; }
+  .sel:hover, .sel[data-open="1"] { background:var(--hover); color:var(--text); }
+  .sel .k { color:var(--faint); font-size:11px; }
+  .sel .v { font-family:var(--mono); font-size:11.5px; color:var(--text); font-variant-numeric:tabular-nums; }
+  .sel .caret { color:var(--muted); display:flex; margin-left:1px; }
+  .sel[data-open="1"] .caret { color:var(--text); }
+
+  .menu { position:fixed; z-index:60; min-width:132px; background:var(--base);
+          border:1px solid var(--border); border-radius:6px; padding:4px;
+          box-shadow:0 10px 24px rgba(20,19,17,.16), 0 2px 6px rgba(20,19,17,.08); }
+  body[data-theme="dark"] .menu { box-shadow:0 12px 28px rgba(0,0,0,.55); }
+  .menu[hidden] { display:none; }
+  .menu .mi { height:28px; width:100%; display:flex; align-items:center; gap:8px; padding:0 8px;
+              border-radius:4px; font-size:12px; color:var(--text); white-space:nowrap; text-align:left; }
+  .menu .mi:hover { background:var(--hover); }
+  .menu .mi .chk { width:12px; flex:none; display:flex; justify-content:center; color:var(--accent); }
+  .menu .mi .kbd2 { margin-left:auto; font-family:var(--mono); font-size:10.5px; color:var(--faint); }
+  .menu .mi .val { margin-left:auto; font-family:var(--mono); font-size:11.5px; color:var(--muted); }
+  .menu .div { height:1px; background:var(--hairline); margin:4px 2px; }
+  .menu .mlabel { padding:6px 8px 3px; font-size:10.5px; color:var(--faint); }
+
+  .win { display:flex; flex:none; }
+  .winbtn { width:46px; align-self:stretch; display:grid; place-items:center; color:var(--muted); }
+  .winbtn:hover { background:var(--hover); color:var(--text); }
+  .winbtn.close:hover { background:var(--danger); color:#fff; }
+
+  /* ---------- tooltips (specimen only) ---------- */
+  .tip { position:absolute; top:34px; left:50%; transform:translateX(-50%);
+         background:var(--text); color:var(--base); border-radius:5px; padding:5px 7px;
+         font-size:11px; display:flex; align-items:center; gap:6px; white-space:nowrap;
+         box-shadow:0 8px 20px rgba(20,19,17,.22); z-index:9; }
+  .tip kbd { font-family:var(--mono); font-size:10px; padding:1.5px 4px; border-radius:3px;
+             background:rgba(255,255,255,.16); color:var(--base); }
+  body[data-tips="1"] .tb[data-tip]:hover .tip { display:flex; }
+  .tb .tip { display:none; }
+
+  /* ---------- tabs (unchanged from 0001) ---------- */
+  .tabs { height:32px; flex:none; display:flex; align-items:stretch; background:var(--sunken);
+          border-bottom:1px solid var(--hairline); padding-left:8px; }
+  .tab { display:flex; align-items:center; gap:8px; padding:0 8px 0 12px; font-size:12px;
+         color:var(--muted); position:relative; }
+  .tab.active { background:var(--base); color:var(--text); }
+  .tab.active::after { content:""; position:absolute; left:0; right:0; bottom:-1px; height:2px;
+                       background:var(--accent); }
+  .tab .x { width:18px; height:18px; border-radius:3px; display:flex; align-items:center;
+            justify-content:center; color:var(--faint); }
+  .tab .x:hover { background:var(--active); color:var(--text); }
+
+  /* ---------- table (unchanged from 0001) ---------- */
+  .table { flex:1; min-height:0; display:flex; flex-direction:column; position:relative; }
+  .thead { height:28px; flex:none; display:flex; background:var(--sunken); overflow:hidden;
+           border-bottom:1px solid var(--hairline); position:relative; z-index:3; }
+  .hgutter { width:80px; flex:none; border-right:1px solid var(--hairline); }
+  .hcell { flex:none; padding:0 10px; display:flex; align-items:center; font-size:12px;
+           color:var(--muted); border-right:1px solid var(--col-line); overflow:hidden;
+           white-space:nowrap; position:relative; }
+  .hcell.num { justify-content:flex-end; }
+  .hcell.click { cursor:pointer; }
+  .hcell.click:hover { background:var(--hover); color:var(--text); }
+  .hcell.on { background:var(--active); color:var(--text); }
+  .hcell.on::after { content:""; position:absolute; left:0; right:0; bottom:0; height:1px;
+                     background:var(--accent); }
+  .hcell span { overflow:hidden; text-overflow:ellipsis; }
+
+  .tbody { flex:1; min-height:0; overflow:hidden; position:relative; }
+  .row { height:24px; display:flex; }
+  .gut { width:80px; flex:none; display:flex; align-items:center; background:var(--sunken);
+         border-right:1px solid var(--hairline); position:relative; z-index:2; }
+  .mark { width:16px; margin-left:8px; display:flex; align-items:center; justify-content:center; }
+  .mark i { width:2px; height:12px; border-radius:1px; background:var(--accent); }
+  .ln { flex:1; text-align:right; padding-right:12px; font:11.5px/24px var(--mono);
+        color:var(--muted); font-variant-numeric:tabular-nums; }
+  .cell { flex:none; padding:0 10px; display:flex; align-items:center; font-size:12px;
+          border-right:1px solid var(--col-line); overflow:hidden; white-space:nowrap;
+          color:var(--text); }
+  .cell .v { overflow:hidden; text-overflow:ellipsis; }
+  .cell.mono { font-family:var(--mono); font-size:12px; }
+  .cell.num { justify-content:flex-end; font-variant-numeric:tabular-nums; }
+  .cell.dim { color:var(--muted); }
+  .selrect { position:absolute; z-index:2; pointer-events:none;
+             background:var(--sel); border:1px solid var(--sel-line); }
+  .vbar { position:absolute; top:28px; right:2px; bottom:10px; width:6px; pointer-events:none; z-index:4; }
+  .vbar i { position:absolute; left:1px; width:4px; border-radius:2px; background:var(--border); }
+  .hbar { height:10px; flex:none; background:var(--sunken); position:relative;
+          border-top:1px solid var(--hairline); }
+  .hbar .thumb { position:absolute; top:3px; bottom:3px; left:2px; width:81%; border-radius:3px;
+                 background:var(--border); }
+
+  /* ---------- bottom panel (unchanged from 0001) ---------- */
+  .panel { height:176px; flex:none; border-top:1px solid var(--hairline); background:var(--base);
+           display:flex; flex-direction:column; overflow:hidden; }
+  .panel-head { height:28px; flex:none; display:flex; align-items:stretch; padding:0 4px 0 8px;
+                border-bottom:1px solid var(--hairline); }
+  .ptab { font-size:12px; padding:0 8px; display:flex; align-items:center; gap:6px; position:relative;
+          color:var(--muted); }
+  .ptab .n { font:11px/1 var(--mono); color:var(--faint); font-variant-numeric:tabular-nums; }
+  .ptab.on { color:var(--text); }
+  .ptab.on::after { content:""; position:absolute; left:8px; right:8px; bottom:0; height:2px;
+                    background:var(--accent); }
+  .ptab:hover { color:var(--text); }
+  .panel-head .grow { flex:1; }
+
+  .stats { padding:0 12px; }
+  .stats-sum { height:24px; display:flex; align-items:center; gap:8px; color:var(--muted);
+               font-size:11px; white-space:nowrap; }
+  .stats-sum b { color:var(--text); font-weight:500; font-size:12px; font-family:var(--mono); }
+  .stats-sum .sep { color:var(--faint); }
+  .stats-sum .grow { flex:1; }
+  .stats-sum .scope { color:var(--faint); }
+  .value-row { height:24px; display:flex; align-items:center; gap:12px; font-size:12px; }
+  .value-row .vname { width:120px; flex:none; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .value-row .track { flex:1; max-width:520px; height:4px; border-radius:2px; background:var(--track); }
+  .value-row .track i { display:block; height:4px; border-radius:2px; background:var(--bar); }
+  .value-row .vcount { width:84px; flex:none; text-align:right; font-family:var(--mono);
+                       font-size:11.5px; font-variant-numeric:tabular-nums; }
+  .value-row .vshare { width:44px; flex:none; text-align:right; color:var(--muted);
+                       font-family:var(--mono); font-size:11.5px; font-variant-numeric:tabular-nums; }
+
+  /* ---------- status bar ---------- */
+  .status { height:28px; flex:none; display:flex; align-items:center; gap:16px; padding:0 12px;
+            background:var(--sunken); border-top:1px solid var(--hairline); color:var(--muted);
+            font:11px/1 var(--ui); white-space:nowrap; }
+  .status .mono { font-family:var(--mono); font-size:11px; font-variant-numeric:tabular-nums; }
+  .status .grow { flex:1; }
+
+  /* ---------- anatomy figure ---------- */
+  .an { border:1px solid var(--hairline); border-radius:8px; background:var(--base); overflow:hidden; }
+  .an-row { height:36px; display:flex; align-items:stretch; background:var(--sunken);
+            border-bottom:1px solid var(--hairline); }
+  .an-zone { display:flex; align-items:center; gap:2px; padding:0 6px; position:relative; }
+  .an-zone::before { content:""; position:absolute; inset:3px 2px; border-radius:4px;
+                     background:rgba(176,74,56,.07); }
+  .an-zone > * { position:relative; }
+  .an-zone .lbl { font:10px/1 var(--mono); color:var(--note); letter-spacing:.02em; }
+  .an-ticks { display:flex; align-items:stretch; height:24px; border-bottom:1px solid var(--hairline);
+              background:var(--sunken); }
+  .an-ticks .t { display:flex; align-items:center; gap:6px; padding:0 6px; font:10.5px/1 var(--mono);
+                 color:var(--note); border-right:1px dashed rgba(176,74,56,.35); }
+  .an-ticks .t:last-child { border-right:0; }
+  .an-ticks .t span { color:var(--muted); font-family:var(--ui); font-size:11px; }
+  .an-note { display:flex; flex-wrap:wrap; gap:6px 22px; padding:12px 14px; font-size:11.5px;
+             color:var(--muted); }
+  .an-note b { color:var(--text); font-weight:500; }
+
+  .spec { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:10px 28px;
+          font-size:12px; color:var(--muted); max-width:1080px; }
+  .spec div { display:flex; gap:8px; }
+  .spec .k { font-family:var(--mono); font-size:11px; color:var(--note); white-space:nowrap;
+             min-width:74px; }
+  .spec .v { line-height:1.6; }
+  .spec code, .page code { font-family:var(--mono); font-size:11px; color:var(--text);
+                           background:var(--hover); padding:1px 4px; border-radius:3px; }
+
+  .menu.static { position:static; display:inline-block; margin:0; }
+  .menu-demo { display:flex; gap:24px; align-items:stretch; padding-top:6px; }
+  .menu-demo .slot { display:flex; flex-direction:column; gap:8px; justify-content:space-between; }
+  .menu-demo .n { font-size:10.5px; color:var(--faint); font-family:var(--mono); }
+  .tips-demo { display:flex; gap:26px; align-items:flex-start; padding:26px 6px 10px; flex-wrap:wrap; }
+  .tips-demo .slot { width:120px; display:flex; flex-direction:column; align-items:center; gap:10px; }
+  .tips-demo .ghostbtn { width:28px; height:28px; border-radius:4px; display:grid; place-items:center;
+                         color:var(--muted); background:var(--hover); }
+  .tips-demo .static-tip { background:var(--text); color:var(--base); border-radius:5px; padding:5px 7px;
+                           font-size:11px; display:flex; align-items:center; gap:6px; white-space:nowrap;
+                           box-shadow:0 8px 20px rgba(20,19,17,.18); }
+  .tips-demo .static-tip kbd { font-family:var(--mono); font-size:10px; padding:1.5px 4px;
+                               border-radius:3px; background:rgba(255,255,255,.16); }
+  .tips-demo .n { font-size:10.5px; color:var(--faint); font-family:var(--mono); }
+</style>
+</head>
+<body data-theme="light" data-view="table" data-tips="1">
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <g id="i-open"><path d="M3 8V6a2 2 0 0 1 2-2h4l2 3h5a2 2 0 0 1 2 2v1"/><path d="M3 8h17l-2 8.2A2 2 0 0 1 16.1 18H5.9a2 2 0 0 1-2-1.6z"/></g>
+  <g id="i-search"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></g>
+  <g id="i-replace"><path d="M4 8h11l-3-3"/><path d="M15 8l-3 3"/><path d="M20 16H9l3 3"/><path d="M9 16l3-3"/></g>
+  <g id="i-goto"><path d="M12 4v11"/><path d="M7.5 10.5 12 15l4.5-4.5"/><path d="M5 20h14"/></g>
+  <g id="i-filter"><path d="M4 5h16l-6 7v6l-4 2v-8z"/></g>
+  <g id="i-bookmark"><path d="m17 20-5-3-5 3V5h10z"/></g>
+  <g id="i-moon"><path d="M12 3a6.5 6.5 0 0 0 9 9 9 9 0 1 1-9-9z"/></g>
+  <g id="i-sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></g>
+  <g id="i-more"><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/></g>
+  <g id="i-x"><path d="M6 6l12 12M18 6 6 18"/></g>
+  <g id="i-min"><path d="M5 12h14"/></g>
+  <g id="i-max"><rect x="5.5" y="5.5" width="13" height="13" rx="1"/></g>
+  <g id="i-table"><rect x="3" y="4" width="18" height="16" rx="1.5"/><path d="M3 9h18M9 9v11M15 9v11"/></g>
+  <g id="i-text"><path d="M5 6h14M5 11h14M5 16h9"/></g>
+  <g id="i-caret"><path d="m6 9 6 6 6-6"/></g>
+  <g id="i-check"><path d="m5 13 4 4 10-10"/></g>
+</defs></svg>
+
+<div class="menu" id="menu" hidden></div>
+
+<div class="page">
+  <h1>把标题栏和菜单栏合成一行</h1>
+  <p class="sub">
+    Peek 现在在最上面花了 64px 两行：系统标题栏（重复着标签页里已有的文件名）和一条同样高的工具栏。
+    合并后只有一行 36px，同一行里放文档路径、文档动作、视图与数据设置、以及窗口按钮。
+    颜色和字号沿用 <code>theme.rs</code> 的色板，没有新增颜色。
+  </p>
+
+  <div class="proto-controls">
+    <span class="pc-label">主题</span>
+    <button data-theme-btn="light" aria-pressed="true">浅色</button>
+    <button data-theme-btn="dark" aria-pressed="false">深色</button>
+    <span class="sep"></span>
+    <span class="pc-label">视图</span>
+    <button data-view-btn="table" aria-pressed="true">表格</button>
+    <button data-view-btn="text" aria-pressed="false">文本</button>
+    <span class="sep"></span>
+    <span class="pc-label">提示</span>
+    <button data-tips-btn aria-pressed="true">显示快捷键</button>
+  </div>
+
+  <h2><span class="n">1</span>改了什么</h2>
+  <div class="cmp">
+    <div class="cmp-item">
+      <div class="cmp-head"><span class="tag">现在</span>系统标题栏 + 工具栏
+        <span class="num">64px</span>
+        <span style="color:var(--faint);font-size:11px">系统标题栏跟随 OS 主题，不跟随 Ctrl+T</span></div>
+      <div>
+        <div class="sysbar">
+          <div class="t">D:\export\2026-10\orders-2026-10.csv — Peek</div>
+          <div class="sb"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><use href="#i-min"/></svg></div>
+          <div class="sb"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2"><use href="#i-max"/></svg></div>
+          <div class="sb close"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><use href="#i-x"/></svg></div>
+        </div>
+        <div class="oldbar">
+          <span class="tb2">打开</span><span class="tb2">查找</span><span class="tb2">替换</span>
+          <span class="tb2">跳转</span><span class="tb2">筛选</span>
+          <span class="grow"></span>
+          <span class="tb2">表格</span><span class="tb2 quiet">逗号</span><span class="tb2 quiet">UTF-8</span>
+          <span class="tb2 quiet"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-moon"/></svg></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="cmp-item">
+      <div class="cmp-head"><span class="tag">合并后</span>一行：路径 + 动作 + 视图数据 + 窗口按钮
+        <span class="num">36px</span>
+        <span style="color:var(--faint);font-size:11px">省下 28px，加上标签页整条 chrome 从 96 降到 68</span></div>
+      <div class="window" id="cmp-window" style="width:100%; height:auto; border-radius:8px;">
+        <div class="tbar" id="tbar-cmp"></div>
+      </div>
+    </div>
+  </div>
+
+  <h2><span class="n">2</span>整窗</h2>
+  <div class="stage">
+    <div>
+      <div class="window main" id="app-main">
+        <div class="tbar" id="tbar-main"></div>
+        <div class="tabs" id="tabs-main"></div>
+        <div class="table">
+          <div class="thead" id="thead"></div>
+          <div class="tbody" id="tbody"></div>
+          <div class="selrect" id="selrect" hidden></div>
+          <div class="vbar"><i style="top:1%; height:41%"></i></div>
+          <div class="hbar"><div class="thumb"></div></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <button class="ptab">匹配 <span class="n">18</span></button>
+            <button class="ptab on">统计</button>
+            <button class="ptab">书签 <span class="n">6</span></button>
+            <div class="grow"></div>
+            <button class="tb" style="align-self:center"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><use href="#i-x"/></svg></button>
+          </div>
+          <div id="panel-body"></div>
+        </div>
+        <div class="status">
+          <span id="stat-left">已选 3 行 × 5 列 · 15 单元格 · 412 字符</span>
+          <span class="grow"></span>
+          <span class="mono" id="stat-range">1,204,551–1,204,568</span>
+          <span class="mono">4.72 GB</span>
+          <span class="mono">2,846,104 行</span>
+        </div>
+      </div>
+      <div class="caption" style="margin-top:8px">1280 × 760 · <b>正常宽度</b>：六个动作全部可见，方便键盘以外的鼠标用户</div>
+    </div>
+
+    <div>
+      <div class="window narrow" id="app-narrow">
+        <div class="tbar" id="tbar-narrow"></div>
+        <div class="tabs" id="tabs-narrow"></div>
+        <div class="table">
+          <div class="thead" id="thead-n"></div>
+          <div class="tbody" id="tbody-n"></div>
+          <div class="vbar"><i style="top:1%; height:58%"></i></div>
+          <div class="hbar"><div class="thumb" style="width:62%"></div></div>
+        </div>
+        <div class="status">
+          <span id="stat-left-n">已选 1 列 · 214,806 个非空值</span>
+          <span class="grow"></span>
+          <span class="mono">1,204,551–1,204,568</span>
+        </div>
+      </div>
+      <div class="caption" style="margin-top:8px">660 × 520 · <b>折叠态</b>（触发阈值 ≈ 900px）：两个动作与分隔符进 ⋯，分段控件降成一个图标，路径换成省略号而不是消失</div>
+    </div>
+  </div>
+
+  <h2><span class="n">3</span>一行怎么分</h2>
+  <div class="an">
+    <div class="an-ticks">
+      <div class="t" style="width:150px">A <span>文档身份 · 整段可拖</span></div>
+      <div class="t" style="flex:1">拖动区 / 双击最大化</div>
+      <div class="t" style="width:186px">B <span>动作 6 × 28</span></div>
+      <div class="t" style="width:196px">C <span>视图与数据</span></div>
+      <div class="t" style="width:138px">D <span>窗口 3 × 46</span></div>
+    </div>
+    <div class="an-row">
+      <div class="an-zone" style="width:150px">
+        <span class="lbl" style="padding:0 6px">Peek │ D:\…\orders.csv</span>
+      </div>
+      <div class="an-zone" style="flex:1; justify-content:center">
+        <span class="lbl">← 36px 一行，这里是唯一的拖动面 →</span>
+      </div>
+      <div class="an-zone" style="width:186px; justify-content:space-between">
+        <span class="lbl">⇱ ⌕ ⇄ ⇥ ⛃ ⚑</span>
+      </div>
+      <div class="an-zone" style="width:196px; justify-content:space-between">
+        <span class="lbl">表格│文本  分隔符,▾  UTF-8▾  ☾</span>
+      </div>
+      <div class="an-zone" style="width:138px; justify-content:space-around">
+        <span class="lbl">─ □ ✕</span>
+      </div>
+    </div>
+    <div class="an-note">
+      <div><b>A</b> 品牌 11.5px/500 · 竖线 1×16 · 路径 12px（父级 muted，叶子正文色）；整段是拖动面，超宽时尾部省略号</div>
+      <div><b>B</b> 按钮 28×28 / 圆角 4 / 图标 16px / 描边 1.5 / 间距 2</div>
+      <div><b>C</b> 分段高 24（边框 1）· 两个 select 高 24 · 组内间距 4</div>
+      <div><b>D</b> 46×36 / 图标 10px / 关闭 hover = danger</div>
+    </div>
+  </div>
+
+  <h2><span class="n">4</span>提示条（唯一带快捷键的地方）</h2>
+  <div class="tips-demo">
+    <div class="slot">
+      <div class="ghostbtn"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-search"/></svg></div>
+      <div class="static-tip">查找 <kbd>Ctrl</kbd><kbd>F</kbd></div>
+      <span class="n">Ctrl+F</span>
+    </div>
+    <div class="slot">
+      <div class="ghostbtn"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-replace"/></svg></div>
+      <div class="static-tip">替换 <kbd>Ctrl</kbd><kbd>H</kbd></div>
+      <span class="n">Ctrl+H</span>
+    </div>
+    <div class="slot">
+      <div class="ghostbtn"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-goto"/></svg></div>
+      <div class="static-tip">跳到行 <kbd>Ctrl</kbd><kbd>G</kbd></div>
+      <span class="n">Ctrl+G</span>
+    </div>
+    <div class="slot">
+      <div class="ghostbtn"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-filter"/></svg></div>
+      <div class="static-tip">列筛选 <kbd>Ctrl</kbd><kbd>L</kbd></div>
+      <span class="n">Ctrl+L</span>
+    </div>
+    <div class="slot">
+      <div class="ghostbtn"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-bookmark"/></svg></div>
+      <div class="static-tip">标记这一行 <kbd>Alt</kbd><kbd>M</kbd></div>
+      <span class="n">Alt+M</span>
+    </div>
+  </div>
+
+  <h2><span class="n">5</span>两个 select 打开是什么</h2>
+  <div class="menu-demo">
+    <div class="slot">
+      <div class="menu static" id="menu-demo-sep"></div>
+      <span class="n">分隔符 · 四个可选值，勾在当前的</span>
+    </div>
+    <div class="slot">
+      <div class="menu static" id="menu-demo-enc"></div>
+      <span class="n">编码 · 常用六种，长尾走「更多编码…」的搜索框</span>
+    </div>
+  </div>
+
+  <h2><span class="n">6</span>取舍</h2>
+  <div class="spec">
+    <div><span class="k">标题行</span><span class="v">只写路径，不写「— Peek」：标签页里已有文件名，路径回答的是标签页答不了的问题——这个文件在哪。</span></div>
+    <div><span class="k">表格 / 文本</span><span class="v">从「一个按钮显示当前状态」改成两段式：两个选项都在，当前的那个亮着，点哪里只会发生一件事。</span></div>
+    <div><span class="k">分隔符 / 编码</span><span class="v">改成 select：等宽的值 + 一个 caret，点开是带勾选的列表。caret 是"这里能改"的唯一提示，比一个循环切换的按钮诚实——点之前就知道会发生什么。</span></div>
+    <div><span class="k">拖动与省略</span><span class="v">A 段整块是 <code>WindowControlArea::Drag</code>：品牌、竖线、路径、右侧留白都能按住拖动窗口，路径再长也不影响。超宽时父级目录先省略，文件名再省略，动作区的位置永远不变。</span></div>
+    <div><span class="k">状态栏</span><span class="v">编码已经在标题行常驻，状态栏就去掉它，只留可见行范围、文件大小、总行数。</span></div>
+    <div><span class="k">标签页</span><span class="v">仍单独一行 32px：拖动面在标题行，标签上拖动会和「拖出去另开窗口」抢手势；标题行在 560px 最小宽度下也放不下多个文件名。</span></div>
+    <div><span class="k">系统按钮</span><span class="v">自己画，才能让深色主题不再顶着一条系统浅色横条；46×36 是 Windows 的命中区尺寸，关闭 hover 用 danger。</span></div>
+  </div>
+
+  <h2><span class="n">7</span>怎么落进 GPUI</h2>
+  <div class="spec">
+    <div><span class="k">去掉系统栏</span><span class="v"><code>WindowOptions.titlebar.appears_transparent = true</code>：Windows 端 <code>WM_NCCALCSIZE</code> 不再让出标题栏，<code>WS_THICKFRAME</code> 保留，边角仍可拖拽改大小。</span></div>
+    <div><span class="k">拖动与双击</span><span class="v">标题行空白区挂 <code>.window_control_area(WindowControlArea::Drag)</code>，命中测试交给系统；双击最大化不用自己写。</span></div>
+    <div><span class="k">三个按钮</span><span class="v"><code>Min</code> / <code>Max</code> / <code>Close</code> 三个区域 + <code>window.minimize_window()</code>、<code>window.zoom_window()</code>；关闭仍走已有的 <code>on_window_should_close</code>（隐藏到托盘）。</span></div>
+    <div><span class="k">视图改动</span><span class="v">把现在的 <code>toolbar()</code> 换成 <code>title_bar()</code>，<code>tab_strip()</code> 一行不动；<code>set_window_title</code> 继续调（任务栏与 Alt-Tab 用它）。</span></div>
+  </div>
+</div>
+
+<script>
+  const COLS = [
+    { key:"id",    name:"order_id",   w:92,  mono:true },
+    { key:"ts",    name:"created_at", w:152, mono:true },
+    { key:"cust",  name:"customer",   w:88 },
+    { key:"status",name:"status",     w:80 },
+    { key:"amount",name:"amount",     w:96,  mono:true, num:true },
+    { key:"city",  name:"city",       w:72 },
+    { key:"channel",name:"channel",   w:92 },
+    { key:"note",  name:"note",       w:236, dim:true }
+  ];
+
+  const NAMES = ["王敏","李思远","张倩","陈立","刘洋","赵一鸣","周蕊","吴桐","孙浩","郑晓",
+                 "何静","徐帆","马骁","朱琳","胡杨","高远","林可","罗晨"];
+  const CITIES = ["上海","杭州","北京","深圳","成都","广州","南京","苏州"];
+  const CHANNELS = ["App","H5","小程序","POS","客服"];
+  const NOTES = ["改期至周五，已确认","发票已开，电子版","客户要求拆单","优惠券与活动价叠加",
+                 "地址已更正","保留原支付方式"];
+
+  function rng(seed) {
+    return function () {
+      seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+      let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+  const pad = n => String(n).padStart(2, "0");
+  function stamp(base, s) {
+    const d = new Date(base.getTime() + s * 1000);
+    return `${d.getUTCFullYear()}-${pad(d.getUTCMonth()+1)}-${pad(d.getUTCDate())} `
+         + `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+  }
+
+  function makeRows(startLine, count, seed) {
+    const r = rng(seed);
+    const base = new Date(Date.UTC(2026, 9, 14, 1, 12, 33));
+    const out = [];
+    for (let i = 0; i < count; i++) {
+      out.push({
+        n: startLine + i,
+        ts: stamp(base, i * 17 + Math.floor(r() * 6)),
+        id: String(8823194 + i * 7 + Math.floor(r() * 3)),
+        cust: NAMES[Math.floor(r() * NAMES.length)],
+        status: ["已支付","已支付","待支付","已取消","退款中"][Math.floor(r()*5)],
+        amount: (12 + r() * 9987).toFixed(2),
+        city: CITIES[Math.floor(r() * CITIES.length)],
+        channel: CHANNELS[Math.floor(r() * CHANNELS.length)],
+        note: NOTES[(i * 3) % NOTES.length]
+      });
+    }
+    return out;
+  }
+
+  const ROWS = makeRows(1204551, 22, 41);
+  const BOOKMARKS = [1204556, 1204562, 1205108];
+
+  const STATS = {
+    title:"status", kind:"文本列", nonEmpty:"2,846,103 / 2,846,103", distinct:"5", empty:"0",
+    scope:"整个文件 · 2,846,104 行",
+    values:[["已支付","1,284,401","45.1%",100],["待支付","612,884","21.5%",48],
+            ["已取消","498,120","17.5%",39],["退款中","281,442","9.9%",22],
+            ["超时关闭","169,256","5.9%",13]]
+  };
+
+  const esc = s => String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  const DELIMS = [
+    { v:",",  label:"逗号",   hint:","  },
+    { v:"\\t", label:"制表符", hint:"\\t" },
+    { v:";",  label:"分号",   hint:";"  },
+    { v:"|",  label:"竖线",   hint:"|"  }
+  ];
+  const ENCODINGS = [
+    { v:"UTF-8",     label:"UTF-8" },
+    { v:"UTF-16LE",  label:"UTF-16LE" },
+    { v:"UTF-16BE",  label:"UTF-16BE" },
+    { v:"GBK",       label:"简体中文 (GBK)" },
+    { v:"GB18030",   label:"简体中文 (GB18030)" },
+    { v:"BIG5",      label:"繁体中文 (BIG5)" }
+  ];
+
+  const state = { theme:"light", view:"table", tips:true, col:"status",
+                  delim:",", enc:"UTF-8", menu:null, anchor:null };
+  const openAttr = (kind, variant) =>
+    (state.menu && state.menu.kind === kind && state.menu.variant === variant)
+      ? ' data-open="1"' : "";
+
+  const ico = (id, size) =>
+    `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor"` +
+    ` stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#${id}"/></svg>`;
+
+  /* One builder for all three copies of the row, so the comparison, the window
+     and the narrow variant can never drift apart. */
+  function titleRow(variant) {
+    const narrow = variant === "narrow";
+    const acts = narrow
+      ? [["i-open","打开","Ctrl+O"],["i-search","查找","Ctrl+F"],
+         ["i-replace","替换","Ctrl+H"],["i-goto","跳到行","Ctrl+G"]]
+      : [["i-open","打开","Ctrl+O"],["i-search","查找","Ctrl+F"],
+         ["i-replace","替换","Ctrl+H"],["i-goto","跳到行","Ctrl+G"],
+         ["i-filter","列筛选","Ctrl+L"],["i-bookmark","标记这一行","Alt+M"]];
+
+    const actHtml = acts.map(([icon, label, key]) => {
+      const kbd = key.replace(/\+/g, "</kbd><kbd>");
+      return `<button class="tb" data-tip title="${label}">${ico(icon, 16)}` +
+             `<span class="tip">${label} <kbd>${kbd}</kbd></span></button>`;
+    }).join("");
+
+    const segHtml = narrow
+      ? `<div class="seg one" title="${state.view === "table" ? "表格视图" : "文本视图"}">
+           <button class="on">${ico(state.view === "table" ? "i-table" : "i-text", 14)}</button>
+         </div>`
+      : `<div class="seg">
+           <button class="${state.view === "table" ? "on" : ""}">表格</button>
+           <button class="${state.view === "text" ? "on" : ""}">文本</button>
+         </div>`;
+
+    const caret = `<span class="caret">${ico("i-caret", 12)}</span>`;
+    // A select, not a chip: the caret is what tells the reader the value can be
+    // changed here, and the chosen item in its menu carries the check.
+    const delimSelect = `<button class="sel" data-menu="sep" data-row="${variant}"` +
+      ` title="分隔符 · ${DELIMS.find(d => d.v === state.delim).label}"${openAttr("sep", variant)}>` +
+      `<span class="k">分隔符</span><span class="v">${esc(state.delim)}</span>${caret}</button>`;
+    const encSelect = `<button class="sel" data-menu="enc" data-row="${variant}"` +
+      ` title="用其它编码重新打开"${openAttr("enc", variant)}>` +
+      `<span class="v">${state.enc}</span>${caret}</button>`;
+    const moreBtn = `<button class="tb" data-menu="more" data-row="${variant}"` +
+      ` title="更多动作"${openAttr("more", variant)}>${ico("i-more", 16)}</button>`;
+
+    const controls = narrow ? encSelect : `${delimSelect}${encSelect}`;
+
+    // The narrow row keeps the whole path — it just ellipsizes, which is the
+    // point: the drag surface never shrinks away, only the tail of the text does.
+    const crumbs = narrow
+      ? `<span class="crumbs">D:/上市材料<span class="sl">›</span>2026-10<span class="sl">›</span>华东大区<span class="sl">›</span>订单导出</span>
+         <span class="sl" style="color:var(--faint);font-size:11px">›</span>
+         <span class="leaf">orders-2026-10-final-v3.csv</span>`
+      : `<span class="crumbs">D:/export<span class="sl">›</span>2026-10</span>
+         <span class="sl" style="color:var(--faint);font-size:11px">›</span>
+         <span class="leaf">orders-2026-10.csv</span>`;
+
+    return `<div class="ident">
+        <span class="brand">Peek</span>
+        <span class="vsep"></span>
+        <div class="path">${crumbs}</div>
+      </div>
+      <div class="acts">${actHtml}${narrow ? moreBtn : ""}</div>
+      <span class="vsep"></span>
+      <div class="data">${segHtml}${controls}
+        <button class="tb" data-tip title="切换主题">${ico(state.theme === "dark" ? "i-sun" : "i-moon", 16)}
+          <span class="tip">切换主题 <kbd>Ctrl</kbd><kbd>T</kbd></span></button>
+      </div>
+      <span class="vsep" style="margin:0 4px"></span>
+      <div class="win">
+        <button class="winbtn">${ico("i-min", 10)}</button>
+        <button class="winbtn">${ico("i-max", 10)}</button>
+        <button class="winbtn close">${ico("i-x", 11)}</button>
+      </div>`;
+  }
+
+  /* ---- selects: one popup, positioned against the trigger that opened it ---- */
+  function menuHtml(kind) {
+    if (kind === "sep") {
+      return `<div class="mlabel">分隔符</div>` + DELIMS.map(d =>
+        `<button class="mi" data-pick="sep" data-v="${esc(d.v)}">` +
+        `<span class="chk">${d.v === state.delim ? ico("i-check", 12) : ""}</span>` +
+        `${d.label}<span class="val">${esc(d.v)}</span></button>`).join("");
+    }
+    if (kind === "enc") {
+      return `<div class="mlabel">编码</div>` + ENCODINGS.map(e =>
+        `<button class="mi" data-pick="enc" data-v="${esc(e.v)}">` +
+        `<span class="chk">${e.v === state.enc ? ico("i-check", 12) : ""}</span>` +
+        `${e.label}</button>`).join("") +
+        `<div class="div"></div>` +
+        `<button class="mi" data-act="more-enc"><span class="chk"></span>更多编码…</button>`;
+    }
+    return `<button class="mi" data-act="filter"><span class="chk"></span>列筛选` +
+           `<span class="kbd2">Ctrl L</span></button>` +
+           `<button class="mi" data-act="mark"><span class="chk"></span>标记这一行` +
+           `<span class="kbd2">Alt M</span></button>` +
+           `<div class="div"></div>` +
+           `<button class="mi" data-sub="sep"><span class="chk"></span>分隔符` +
+           `<span class="val">${esc(state.delim)}</span></button>`;
+  }
+
+  function closeMenu() {
+    const menu = document.getElementById("menu");
+    menu.hidden = true;
+    if (state.anchor) state.anchor.removeAttribute("data-open");
+    state.menu = null;
+    state.anchor = null;
+  }
+
+  function showMenu(kind, variant, trigger) {
+    const menu = document.getElementById("menu");
+    if (state.menu && state.menu.kind === kind && state.menu.variant === variant) {
+      closeMenu();
+      return;
+    }
+    if (state.anchor) state.anchor.removeAttribute("data-open");
+    state.menu = { kind, variant };
+    state.anchor = trigger;
+    trigger.setAttribute("data-open", "1");
+    menu.innerHTML = menuHtml(kind);
+    menu.hidden = false;
+    const r = trigger.getBoundingClientRect();
+    const width = menu.offsetWidth;
+    menu.style.left = Math.max(8, Math.min(r.left, window.innerWidth - width - 8)) + "px";
+    menu.style.top = r.bottom + 4 + "px";
+  }
+
+  document.addEventListener("click", (e) => {
+    const trigger = e.target.closest("[data-menu]");
+    if (trigger) {
+      showMenu(trigger.dataset.menu, trigger.dataset.row, trigger);
+      return;
+    }
+    const pick = e.target.closest("[data-pick]");
+    if (pick) {
+      if (pick.dataset.pick === "sep") state.delim = pick.dataset.v;
+      else state.enc = pick.dataset.v;
+      closeMenu();
+      render();
+      return;
+    }
+    const sub = e.target.closest("[data-sub]");
+    if (sub) {
+      const trigger = state.anchor;
+      state.menu = null;
+      showMenu(sub.dataset.sub, "main", trigger);
+      return;
+    }
+    if (e.target.closest("[data-act]")) { closeMenu(); return; }
+    if (!e.target.closest("#menu")) closeMenu();
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeMenu();
+  });
+
+  function tabsHtml(variant) {
+    const name = variant === "narrow" ? "orders-2026-10-final-v3.csv" : "orders-2026-10.csv";
+    return `<div class="tab active">${name}
+        <span class="x">${ico("i-x", 12)}</span></div>
+      <div class="tab">2026-09-30.log<span class="x">${ico("i-x", 12)}</span></div>`;
+  }
+
+  function headerHtml() {
+    const cells = COLS.map(c => {
+      const clickable = ["status","amount","city"].includes(c.key);
+      const on = state.col === c.key ? " on" : "";
+      return `<div class="hcell${c.num ? " num" : ""}${clickable ? " click" : ""}${on}"`
+           + ` style="width:${c.w}px" data-col="${c.key}" title="${c.name}">`
+           + `<span>${c.name}</span></div>`;
+    }).join("");
+    return `<div class="hgutter"></div>${cells}`;
+  }
+
+  function rowHtml(r) {
+    const mark = BOOKMARKS.includes(r.n) ? `<span class="mark"><i></i></span>` : `<span class="mark"></span>`;
+    const cells = COLS.map(c => {
+      const cls = `cell${c.mono ? " mono" : ""}${c.num ? " num" : ""}${c.dim ? " dim" : ""}`;
+      return `<div class="${cls}" style="width:${c.w}px"><span class="v">${esc(r[c.key])}</span></div>`;
+    }).join("");
+    return `<div class="row"><div class="gut">${mark}<span class="ln">${r.n}</span></div>${cells}</div>`;
+  }
+
+  function statsHtml(s) {
+    const rows = s.values.map(([name, count, share, pct]) => `
+      <div class="value-row">
+        <span class="vname">${esc(name)}</span>
+        <span class="track"><i style="width:${pct}%"></i></span>
+        <span class="vcount">${count}</span>
+        <span class="vshare">${share}</span>
+      </div>`).join("");
+    return `<div class="stats">
+      <div class="stats-sum"><b>${s.title}</b><span class="sep">·</span>${s.kind}
+        <span class="sep">·</span>非空 ${s.nonEmpty}
+        <span class="sep">·</span>唯一 ${s.distinct}
+        <span class="sep">·</span>空值 ${s.empty}
+        <span class="grow"></span><span class="scope">${s.scope}</span></div>
+      ${rows}
+    </div>`;
+  }
+
+  function render() {
+    closeMenu();
+    document.body.dataset.theme = state.theme;
+    document.body.dataset.view = state.view;
+    document.body.dataset.tips = state.tips ? "1" : "0";
+
+    document.getElementById("tbar-main").innerHTML = titleRow("main");
+    document.getElementById("tbar-narrow").innerHTML = titleRow("narrow");
+    document.getElementById("tbar-cmp").innerHTML = titleRow("cmp");
+    document.getElementById("tabs-main").innerHTML = tabsHtml("main");
+    document.getElementById("tabs-narrow").innerHTML = tabsHtml("narrow");
+
+    const head = headerHtml();
+    document.getElementById("thead").innerHTML = head;
+    document.getElementById("thead-n").innerHTML = head;
+    const body = state.view === "text" ? "" : ROWS.map(rowHtml).join("");
+    document.getElementById("tbody").innerHTML = body;
+    document.getElementById("tbody-n").innerHTML = state.view === "text" ? "" : ROWS.slice(0, 12).map(rowHtml).join("");
+    document.getElementById("panel-body").innerHTML = statsHtml(STATS);
+    document.getElementById("menu-demo-sep").innerHTML = menuHtml("sep");
+    document.getElementById("menu-demo-enc").innerHTML = menuHtml("enc");
+
+    const rect = document.getElementById("selrect");
+    if (state.view === "table") {
+      const left = 80 + COLS.slice(0, 2).reduce((a, c) => a + c.w, 0);
+      const width = COLS.slice(2, 7).reduce((a, c) => a + c.w, 0);
+      rect.hidden = false;
+      rect.style.left = `${left}px`;
+      rect.style.top = `${28 + 3 * 24}px`;
+      rect.style.width = `${width}px`;
+      rect.style.height = `${3 * 24}px`;
+    } else {
+      rect.hidden = true;
+    }
+
+    document.querySelectorAll("[data-theme-btn]").forEach(b =>
+      b.setAttribute("aria-pressed", String(b.dataset.themeBtn === state.theme)));
+    document.querySelectorAll("[data-view-btn]").forEach(b =>
+      b.setAttribute("aria-pressed", String(b.dataset.viewBtn === state.view)));
+    document.querySelectorAll("[data-tips-btn]").forEach(b =>
+      b.setAttribute("aria-pressed", String(state.tips)));
+  }
+
+  document.querySelectorAll("[data-theme-btn]").forEach(b =>
+    b.addEventListener("click", () => { state.theme = b.dataset.themeBtn; render(); }));
+  document.querySelectorAll("[data-view-btn]").forEach(b =>
+    b.addEventListener("click", () => { state.view = b.dataset.viewBtn; render(); }));
+  document.querySelectorAll("[data-tips-btn]").forEach(b =>
+    b.addEventListener("click", () => { state.tips = !state.tips; render(); }));
+
+  const params = new URLSearchParams(location.search);
+  if (params.get("theme")) state.theme = params.get("theme");
+  if (params.get("view")) state.view = params.get("view");
+  render();
+  // ?menu=sep|enc|more opens that popup, so a screenshot can show it
+  const menuParam = params.get("menu");
+  if (menuParam) {
+    // after the #anchor scroll, so a menu anchored to a fixed trigger lands
+    // under the row as the reader sees it
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const trigger = document.querySelector(`[data-menu="${menuParam}"][data-row="main"]`);
+      if (trigger) showMenu(menuParam, "main", trigger);
+    }));
+  }
+</script>
+</body>
+</html>

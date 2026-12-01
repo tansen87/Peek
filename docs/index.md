@@ -9,7 +9,7 @@
 > 2. 新增/删除模块、改变不变量、修掉一个坑 → 同步改这里,并写上是哪个测试盯着的.
 > 3. 不写教程,不写营销语.读者是模型,它只需要边界条件.
 >
-> 最后同步:2026-12-01(表格冻结表头/行号槽的滚动同步、行号点击选区、表头选中标记修复,`cargo test -p peek` 88 项全绿时的状态).
+> 最后同步:2026-12-01(自绘标题栏上线:标题栏与菜单栏合成一行,分隔符/编码改成下拉,`cargo test -p peek` 93 项全绿时的状态).
 
 ---
 
@@ -31,7 +31,7 @@ Peek 是一个 Windows 桌面大文件文本查看器(GB 级日志),单个 GPUI 
 | 运行(开发) | `cargo run -p peek` |
 | 带文件启动 | `cargo run -p peek -- "D:\logs\big.log"` |
 | 开日志 | `RUST_LOG=debug cargo run -p peek`(bash)/ `$env:RUST_LOG="debug"`(PowerShell) |
-| 全部测试 | `cargo test -p peek`(88 项,约 0.3s) |
+| 全部测试 | `cargo test -p peek`(93 项,约 0.3s) |
 | 单个测试 | `cargo test -p peek --lib ensure_range` |
 | 增量编译耗时 | 约 10 秒,时间基本花在链接 |
 
@@ -51,7 +51,7 @@ docs/design/0001_tauri-to-gpui-migration.md, docs/design/0002_gpui-migration-pla
                             历史迁移方案,描述的是已删除的旧栈,只能当背景资料
 docs/design/0003_large-csv-workbench.md
                             一期 CSV 表格的设计稿与实现清单(含未做项)
-docs/design/prototype/      设计原型(HTML)与三张原型图
+docs/design/prototype/      设计原型(HTML):0001 CSV 工作台、0002 标题栏与菜单栏合并
 crates/large-text-core/     纯文件引擎:零 UI、零 GPUI 依赖(edition 2021)
   src/file_reader.rs          mmap、编码检测(UTF-8/UTF-16/GBK/GB18030/BIG5…)
   src/line_indexer.rs         增量行索引
@@ -67,7 +67,9 @@ crates/peek-app/            GPUI 应用(包名 peek,edition 2024)
   src/actions.rs              面板开关、搜索、跳转、换编码、替换 + Matcher
   src/session.rs              FileSession/SessionStore、行边界、流式替换、格式化
   src/text_ops.rs             原 8 个 tauri command 的纯函数版 + resolve_path
-  src/views/main_view.rs      工具栏、标签条、行网格、结果条、状态栏
+  src/assets.rs               资源源:kit 默认图标之外再补四个(双箭头/跳到行/漏斗/书签)
+  icons/ui/                   上述四个 lucide SVG 的原件
+  src/views/main_view.rs      自绘标题栏(路径/动作/两个下拉/窗口按钮)、标签条、行网格、结果条、状态栏
   src/views/find_bar.rs       查找/替换/跳转共用的一条内联条（非模态）
   src/views/find_panel.rs     只剩编码选择的对话框
   src/views/tests.rs          视图级测试(真实窗口、真实键位)
@@ -119,6 +121,8 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 | `sessions` | `SessionStore`,按 `PathBuf` 缓存 mmap 与行索引;换编码/替换后必须 `reopen` |
 | `scroll` | `UniformListScrollHandle`(列表自绘滚动) |
 | `panel` | `Panel::{None, Find, Replace, Goto, Encoding}`,取代旧版的 5 个布尔 |
+| `title_menu` | 标题栏里开着的下拉(`TitleMenu::{Delimiter, Encoding}`),同一时刻只有一个 |
+| `title_anchors` | 两个下拉触发器在 prepaint 里量到的窗口坐标;弹层靠它挂在自己触发器下面 |
 | `view_mode` | `Text` / `Table`。`.csv`/`.tsv` 打开即 `Table`;工具栏「表格 / 文本」可切回原文 |
 | `bottom_tab`, `bottom_open` | 底部面板的当前标签(匹配/统计/书签)与开关;三者共用同一个分割高度 |
 | `stats_scanning` | 整文件列统计正在飞;期间 `busy = true`,网格不再取窗,同一时刻只有一个扫描 |
@@ -158,6 +162,13 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 - 快捷键链路:`main.rs` 的 `KeyBinding` → `lib.rs` 的 `actions!` → `main_view` 根节点 `on_action`.根节点的 `on_action` 是 **capture** 语义,否则 `InputState` 会在冒泡阶段吞掉 `Ctrl+F/H/G`.
 - **网格里的一行是可选中文本,不是画上去的字形.** 每一行用 `gpui_kit::base::SelectableText`(`ElementId` = `("line", ix)`,用绝对行号,滚动时不换身份)而不是 `StyledText`:由此获得窗口级文本选择(拖选、双击选词、三击选整行)与 `Ctrl+C`.复制链路不在本仓库里——base `Root` 挂了 `TextSelectionLayer` 并把 `ctrl-c` 绑到 `Copy`,它取 `TextSelection::selected_text` 写剪贴板;`Ctrl+C` 落在输入框里时由输入框自己的 `Input` context 先接走,不会串到网格.选区底色用 `theme::selection_wash`(=`theme.selection` 的 35%):`selection` 本身是实心琥珀,直接铺会和"当前命中"的实心块撞脸.`views::tests::dragging_over_the_grid_selects_and_copies_text` 钉住"拖选出来的就是 Ctrl+C 复制到的".
 - **点行号是"选中整行"的第二条路径**(`selected_row`).行号格子 `("gutter", ix)` 的点击把该行记进 `selected_row`,整行铺 `selection_wash`;**选中的行在 `.hover` 里不再上色**(否则 hover 盖住 wash,见 §9 坑 9),行号格子也不再画自己的 `gutter` 底,色带从行号连到文字;`Ctrl+C` 由 `main_view` 根节点的 `on_action::<input::Copy>` 处理:没有真实文本选择时才复制这一行.**Action 监听器默认消费 action**——不复制时必须 `cx.propagate()`,否则 base `Root` 的复制永远收不到,拖选复制会静默失效(踩过一次).反过来,在文本列按下(`("line-text", ix)` 的 `on_mouse_down`)或 `reveal_line`(箭头步进/结果行点击/跳行)都会清掉 `selected_row`,两条"选择"不会同时亮.
+- **标题栏是自己画的,一行 36px**(`title_bar`).`WindowOptions.titlebar.appears_transparent = true` 让 Windows 不再绘制非客户区标题栏,于是原来的"系统标题栏 32 + 工具栏 32"合成一行:
+  - A 段 = 文档身份:`Peek` + 竖线 + 路径(斜杠分隔,父级 muted、叶子正文色).整段挂 `WindowControlArea::Drag`,**路径字上也能拖动窗口**,双击最大化由系统处理;路径超宽时父级先省略(`flex_shrink(999.)`),叶子再省(`flex_shrink(1.)`),动作区位置不动.
+  - B 段 = 六个动作(打开/查找/替换/跳到行/列筛选/标记),`Button::ghost().small().icon()` 24×24,图标 16px、1.5 描边,提示里带快捷键.**按钮 id 保持 `open`/`find`/`replace`/`goto`/`filter`/`bookmark`**,`the_toolbar_buttons_are_evenly_spaced` 还在盯它们.
+  - C 段 = `表格|文本` 两段式(两段都画,当前那段亮,`set_view_mode` 直接选中而不是切换)+ 两个下拉 + 主题.
+  - D 段 = 三个窗口按钮 46×35,`WindowControlArea::{Min,Max,Close}`,关闭 hover 用 `danger`;点击处理只是非 Windows 平台的兜底,Windows 上走系统.
+  - **下拉是 `deferred` 之外的普通绝对层**:触发器在 prepaint 里用 `canvas` 记下自己的窗口坐标(`title_anchors`),弹层由根视图按这个坐标 `absolute().left(x).top(TITLE_BAR_HEIGHT+2)`,因为它是根节点的最后一个子节点,所以画在网格之上.`title_menu` 打开时根节点还插一层 `title-menu-scrim`(从 36px 往下),点别处就关.
+  - 打开下拉时把焦点收回到 `focus_handle`:否则插入符可能停在查找框里,`Esc` 会被输入框自己的绑定吃掉,`close_panel` 收不到.`close_panel` 的第一件事就是关下拉,`Esc` 因此先关弹层再关条.
 - **表格模式(`ViewMode::Table`)是另一套选择模型**.`.csv`/`.tsv` 打开自动进入:表头固定 28px、行号槽用 absolute 覆盖层冻结(只读 `base_handle.offset()`,不读文件),单元格按列宽排布.
   - 表头/行号槽是**纯布局层**:表头按 `offset().x` 平移,行号槽按 `offset().y` 定位;不要在渲染里取行、读磁盘或改 `window_start`.
   - **`offset()` 是"内容被平移了多少",所以它是负的**(向下/向右滚过之后).表头直接用它做 `ml`(`ml(px(offset.x))`,不要取反,§9 坑 10);行号槽要**先取反**得到 `scroll_top = -offset().y`,再 `floor` 成行号 + 取余做亚行位移.对它做 `as usize` 会饱和到 0(负数浮点转整数不是回绕),行号就永远停在文件开头——"序号总比内容晚一行"的成因.
@@ -253,6 +264,17 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 → 守卫:横线改成单元格的 absolute 子元素 `("th-rule", col)`,`left_0/right_0/bottom_0` + `h(px(1.))` + `bg(accent)`;单元格自己保持 `border_r_1().border_color(hairline)`,不再改边框颜色.
 → 测试:`views::tests::a_picked_header_column_is_marked_by_a_bottom_rule_only`(点 `("th", 1)` 后:只有第 1 列有 `th-rule`、它 1px 高且贴单元格下沿、宽度≈列宽;并扫 `painted_quads` 断言列范围内没有高度 >2px 的 `warning` 色块).改回带边框的写法,该断言报 `found ["Bounds { … 152px × 54px }", …]`(27 逻辑像素高的整格琥珀块).
 
+**坑 12:自绘标题栏上线时的三个"静默"问题.**
+(a) 图标空白:`gpui_kit::assets::Assets` 只打包 `default-icons.txt` 里那 106 个 lucide 图标,而 `IconName` 枚举覆盖全部 1800+.用到未打包的名字时 GPUI **什么都不画也不报错**(只有 debug 构建里 `warn_missing_icon` 会给一条 tracing 警告,而测试里没有订阅者).`icons/funnel.svg`、`icons/bookmark.svg`、`icons/corner-down-right.svg`、`icons/arrow-left-right.svg`、`icons/x.svg` 都不在默认集里.
+→ 守卫:`src/assets.rs` 的 `Assets` 先答自己的四个图标、其余转交 kit;`main.rs` 换成 `peek::assets::Assets`.
+→ 测试:`views::tests::the_title_bar_icons_are_bundled`(逐个 `Assets.load(path)`,缺一个就报路径).
+(b) 弹层位置:`deferred(anchored().position(..))` 的坐标是"deferred 元素在父容器里的位置 + position",不是窗口坐标;放在行内时菜单会飘到行中间往下 30px.
+→ 守卫:触发器用 `canvas(|bounds, ..| 写 title_anchors)` 量到窗口坐标,弹层放**根节点最后**,`absolute().left(x).top(36+2)`.
+→ 测试:`the_delimiter_dropdown_rehangs_the_table`(菜单左边 == 触发器左边、上边 == `TITLE_BAR_HEIGHT+2`).
+(c) `Esc` 落空:焦点在查找框里时,输入框自己的 `escape` 绑定先吃掉按键,`close_panel` 根本收不到(条容器上的 `on_key_down` 也救不了,焦点不在条里).
+→ 守卫:打开下拉时 `focus_handle.focus(window, cx)`(弹层接管键盘),`close_panel` 第一件事是 `close_title_menu`.
+→ 测试:`escape_closes_the_dropdown_before_the_strip`(直接派发 `CloseTab`,因为键位表在 `main.rs`、测试 harness 没装).
+
 ---
 
 ## 10. 代码风格硬约束
@@ -311,7 +333,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 ## 13. 改完之后的验证清单
 
 ```bash
-cargo test -p peek            # 88 项,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
+cargo test -p peek            # 93 项,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
 cargo check -p peek --bins    # 只有一个来自 Windows 增量锁文件的环境噪音警告,不应有别的
 cargo run -p peek -- <一个 20 行内的文件>   # 短文件路径:CPU 应立刻归零
 cargo run -p peek -- <一个 GB 级文件>       # 滚到末尾、跳行、搜索、替换

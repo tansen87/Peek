@@ -15,7 +15,9 @@ use gpui_kit::{
   px, size,
 };
 
-use crate::app::{BottomTab, Panel, PeekApp};
+use crate::app::{BottomTab, Panel, PeekApp, TitleMenu};
+use crate::views::main_view::TITLE_BAR_HEIGHT;
+use gpui_kit::assets::IconName as UiIcon;
 
 /// Build the window the way the application does.
 ///
@@ -2041,4 +2043,207 @@ fn a_picked_header_column_is_marked_by_a_bottom_rule_only(cx: &mut TestAppContex
   );
 
   teardown(&mut cx);
+}
+
+/// The title bar is one row: the document on the left, then the actions, the two
+/// dropdowns and the window buttons — all inside 36px, with nothing spilling into
+/// the tab strip below it.
+#[gpui_kit::test]
+fn the_title_bar_holds_everything_in_one_row(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("title.csv");
+  std::fs::write(&path, "id,city,amount\n1,上海,10\n2,杭州,20\n").unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  let row = |cx: &mut VisualTestContext, id: &'static str| {
+    cx.update(|window, _| window.find(id).bounds())
+  };
+  let ident = row(&mut cx, "title-ident");
+  let open = row(&mut cx, "open");
+  let bookmark = row(&mut cx, "bookmark");
+  let delimiter = row(&mut cx, "delimiter");
+  let encoding = row(&mut cx, "encoding");
+  let theme = row(&mut cx, "theme");
+  let close = row(&mut cx, "win-close");
+
+  assert_eq!(ident.origin.x, px(0.), "the document starts at the window edge");
+  assert!(ident.size.width > px(300.), "the drag surface is the wide part");
+  for (name, bounds) in [
+    ("open", open),
+    ("bookmark", bookmark),
+    ("delimiter", delimiter),
+    ("encoding", encoding),
+    ("theme", theme),
+  ] {
+    assert!(
+      bounds.origin.y >= px(0.) && bounds.bottom() <= px(TITLE_BAR_HEIGHT),
+      "{name} escaped the row: {bounds:?}"
+    );
+  }
+  assert_eq!(open.size.width, px(24.), "an action is one 24px target");
+  assert_eq!(close.size.width, px(46.), "a caption button is 46 wide");
+  assert_eq!(delimiter.size.height, px(24.));
+  assert!(
+    delimiter.origin.x > bookmark.origin.x && encoding.origin.x > delimiter.origin.x,
+    "reading order: actions, then delimiter, then encoding"
+  );
+  assert!(
+    close.right() <= px(960.),
+    "the close button sits inside the window: {close:?}"
+  );
+  teardown(&mut cx);
+}
+
+/// Picking a delimiter is a dropdown now: the list opens under its trigger, sits
+/// at least partly over the grid, and choosing an entry re-splits the table.
+#[gpui_kit::test]
+fn the_delimiter_dropdown_rehangs_the_table(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("delim.csv");
+  std::fs::write(&path, "id;city;amount\n1;上海;10\n2;杭州;20\n").unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  // Detection picks the semicolon on its own.
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.table().expect("a table").delimiter, ';')
+  });
+
+  cx.update(|window, cx| window.click("delimiter", cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.title_menu, Some(TitleMenu::Delimiter), "the list is open")
+  });
+
+  let trigger = cx.update(|window, _| window.find("delimiter").bounds());
+  let menu = cx.update(|window, _| window.find("title-menu").bounds());
+  assert_eq!(menu.origin.x, trigger.origin.x, "the list hangs off its trigger");
+  assert_eq!(menu.origin.y, px(TITLE_BAR_HEIGHT + 2.), "and under the row");
+
+  // "逗号" is the first entry; the semicolon table re-splits on it.
+  cx.update(|window, cx| window.click(("menu-delimiter", 0usize), cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.table().expect("a table").delimiter, ',');
+    assert_eq!(app.title_menu, None, "picking one closes the list");
+    assert_eq!(app.status.as_ref(), "分隔符：逗号", "and says so");
+  });
+  teardown(&mut cx);
+}
+
+/// The encoding dropdown lists the six common encodings and ends with the
+/// searchable dialog for the other thirteen.
+#[gpui_kit::test]
+fn the_encoding_dropdown_links_to_the_full_dialog(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("enc.csv");
+  std::fs::write(&path, "id,city\n1,上海\n").unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  cx.update(|window, cx| window.click("encoding", cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  for ix in 0..6usize {
+    assert!(
+      cx.update(|window, _| window.try_find(("menu-encoding", ix)).is_some()),
+      "entry {ix} is missing"
+    );
+  }
+  let more = cx.update(|window, _| window.find(("menu-encoding", 6usize)).bounds());
+  assert!(more.origin.y > px(TITLE_BAR_HEIGHT), "the dialog link is the last row");
+
+  cx.update(|window, cx| window.click(("menu-encoding", 6usize), cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.panel, Panel::Encoding);
+    assert_eq!(app.title_menu, None);
+  });
+  teardown(&mut cx);
+}
+
+/// `Esc` belongs to whatever is closest: the dropdown sits over the strip, so it
+/// closes first and the find bar stays open.
+#[gpui_kit::test]
+fn escape_closes_the_dropdown_before_the_strip(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("esc.csv");
+  std::fs::write(&path, "id,city\n1,上海\n").unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  cx.update(|window, cx| window.click("find", cx));
+  cx.update(|window, cx| window.click("delimiter", cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.panel, Panel::Find, "precondition: the strip is open");
+    assert_eq!(app.title_menu, Some(TitleMenu::Delimiter));
+  });
+
+  // The key table lives in `main.rs`, which this harness does not run, so the
+  // test drives the action the key is bound to. What it pins is the order in
+  // `close_panel`: the dropdown goes before the strip.
+  cx.dispatch_action(crate::CloseTab);
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.title_menu, None, "Esc closed the dropdown");
+    assert_eq!(app.panel, Panel::Find, "and left the strip alone");
+  });
+  cx.dispatch_action(crate::CloseTab);
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.panel, Panel::None, "the second Esc closes the strip");
+  });
+  teardown(&mut cx);
+}
+
+/// Every icon the title bar asks for has to be in the bundled set: a missing
+/// path draws nothing and GPUI does not log it outside debug builds.
+#[gpui_kit::test]
+fn the_title_bar_icons_are_bundled(cx: &mut TestAppContext) {
+  use gpui_kit::AssetSource as _;
+  for icon in [
+      UiIcon::FolderOpen,
+      UiIcon::Search,
+      UiIcon::ArrowLeftRight,
+      UiIcon::CornerDownRight,
+      UiIcon::Funnel,
+      UiIcon::Bookmark,
+      UiIcon::Sun,
+      UiIcon::Moon,
+      UiIcon::Minus,
+      UiIcon::Square,
+      UiIcon::Close,
+      UiIcon::ChevronDown,
+      UiIcon::Check,
+  ] {
+    let path = gpui_kit::component::IconNamed::path(icon);
+    assert!(
+      crate::assets::Assets.load(&path).unwrap().is_some(),
+      "{path} is not served"
+    );
+  }
 }
