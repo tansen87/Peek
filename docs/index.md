@@ -9,7 +9,7 @@
 > 2. 新增/删除模块、改变不变量、修掉一个坑 → 同步改这里,并写上是哪个测试盯着的.
 > 3. 不写教程,不写营销语.读者是模型,它只需要边界条件.
 >
-> 最后同步:2026-12-01(自绘标题栏上线:标题栏与菜单栏合成一行,分隔符/编码改成下拉,`cargo test -p peek` 93 项全绿时的状态).
+> 最后同步:2026-12-01(删除表格模式的列统计:表头只显示列名,底部面板只剩匹配/书签;下拉 scrim 加 `.occlude()` 修掉"选完分隔符后格子被选中";`cargo test -p peek` 88 项全绿时的状态).
 
 ---
 
@@ -31,7 +31,7 @@ Peek 是一个 Windows 桌面大文件文本查看器(GB 级日志),单个 GPUI 
 | 运行(开发) | `cargo run -p peek` |
 | 带文件启动 | `cargo run -p peek -- "D:\logs\big.log"` |
 | 开日志 | `RUST_LOG=debug cargo run -p peek`(bash)/ `$env:RUST_LOG="debug"`(PowerShell) |
-| 全部测试 | `cargo test -p peek`(93 项,约 0.3s) |
+| 全部测试 | `cargo test -p peek`(88 项,约 0.3s) |
 | 单个测试 | `cargo test -p peek --lib ensure_range` |
 | 增量编译耗时 | 约 10 秒,时间基本花在链接 |
 
@@ -61,7 +61,7 @@ crates/large-text-core/     纯文件引擎:零 UI、零 GPUI 依赖(edition 202
 crates/peek-app/            GPUI 应用(包名 peek,edition 2024)
   src/main.rs                 进程入口:日志、窗口、键位、托盘;`#![windows_subsystem = "windows"]` 让双击 exe 不再挂一个黑窗口(从终端启动仍继承 stderr,`RUST_LOG` 照常可见)
   src/lib.rs                  模块导出、actions! 声明、Focusable/Render
-  src/app.rs                  PeekApp 全部状态 + 开文件/取窗/标签/标题 + 表格状态与列统计
+  src/app.rs                  PeekApp 全部状态 + 开文件/取窗/标签/标题 + 表格状态
   src/csv.rs                  CSV 列模型:分隔符识别、RFC 4180 切分、列宽/数字列采样、筛选条件解析
   src/session_state.rs        工作区快照(打开的标签/编码/位置/书签/视图)与最近列表,逐行 key=value
   src/actions.rs              面板开关、搜索、跳转、换编码、替换 + Matcher
@@ -124,9 +124,8 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 | `title_menu` | 标题栏里开着的下拉(`TitleMenu::{Delimiter, Encoding}`),同一时刻只有一个 |
 | `title_anchors` | 两个下拉触发器在 prepaint 里量到的窗口坐标;弹层靠它挂在自己触发器下面 |
 | `view_mode` | `Text` / `Table`。`.csv`/`.tsv` 打开即 `Table`;工具栏「表格 / 文本」可切回原文 |
-| `bottom_tab`, `bottom_open` | 底部面板的当前标签(匹配/统计/书签)与开关;三者共用同一个分割高度 |
-| `stats_scanning` | 整文件列统计正在飞;期间 `busy = true`,网格不再取窗,同一时刻只有一个扫描 |
-| `TabState.csv` | 列模型:分隔符、是否表头、列名/列宽/数字列、选区、统计结果。`None` = 纯文本 |
+| `bottom_tab`, `bottom_open` | 底部面板的当前标签(匹配/书签)与开关;两者共用同一个分割高度 |
+| `TabState.csv` | 列模型:分隔符、是否表头、列名/列宽/数字列、选区。`None` = 纯文本 |
 | `TabState.marks` | 书签,1-based 行号、升序;表格模式下仍是行级(一行 = 一条记录) |
 | 表头偏移 | 表格模式把第 1 行(表头)固定在上方,列表行数 = `list_len() - 1`;`line_at`/`ensure_range`/`scroll_to_item` 都要加/减这个偏移 |
 | `filter`, `filter_scanning`, `filter_pending` | 列筛选结果(保留行的原行号 + 字节偏移)、扫描守卫、扫描期间输入的新查询 |
@@ -167,7 +166,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
   - B 段 = 六个动作(打开/查找/替换/跳到行/列筛选/标记),`Button::ghost().small().icon()` 24×24,图标 16px、1.5 描边,提示里带快捷键.**按钮 id 保持 `open`/`find`/`replace`/`goto`/`filter`/`bookmark`**,`the_toolbar_buttons_are_evenly_spaced` 还在盯它们.
   - C 段 = `表格|文本` 两段式(两段都画,当前那段亮,`set_view_mode` 直接选中而不是切换)+ 两个下拉 + 主题.
   - D 段 = 三个窗口按钮 46×35,`WindowControlArea::{Min,Max,Close}`,关闭 hover 用 `danger`;点击处理只是非 Windows 平台的兜底,Windows 上走系统.
-  - **下拉是 `deferred` 之外的普通绝对层**:触发器在 prepaint 里用 `canvas` 记下自己的窗口坐标(`title_anchors`),弹层由根视图按这个坐标 `absolute().left(x).top(TITLE_BAR_HEIGHT+2)`,因为它是根节点的最后一个子节点,所以画在网格之上.`title_menu` 打开时根节点还插一层 `title-menu-scrim`(从 36px 往下),点别处就关.
+  - **下拉是 `deferred` 之外的普通绝对层**:触发器在 prepaint 里用 `canvas` 记下自己的窗口坐标(`title_anchors`),弹层由根视图按这个坐标 `absolute().left(x).top(TITLE_BAR_HEIGHT+2)`,因为它是根节点的最后一个子节点,所以画在网格之上.`title_menu` 打开时根节点还插一层 `title-menu-scrim`(从 36px 往下,带 `.occlude()`),点别处就关,且点击/悬停都不会漏到下面的网格(§9 坑 12).
   - 打开下拉时把焦点收回到 `focus_handle`:否则插入符可能停在查找框里,`Esc` 会被输入框自己的绑定吃掉,`close_panel` 收不到.`close_panel` 的第一件事就是关下拉,`Esc` 因此先关弹层再关条.
 - **表格模式(`ViewMode::Table`)是另一套选择模型**.`.csv`/`.tsv` 打开自动进入:表头固定 28px、行号槽用 absolute 覆盖层冻结(只读 `base_handle.offset()`,不读文件),单元格按列宽排布.
   - 表头/行号槽是**纯布局层**:表头按 `offset().x` 平移,行号槽按 `offset().y` 定位;不要在渲染里取行、读磁盘或改 `window_start`.
@@ -177,9 +176,8 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
   - **选区的行号是"单元格的行键" `ix + offset`**(有表头时就是原文件行;筛选时 `offset` 为 0,即保留行下标).`select_cell`/`select_row` 存的、`selection_tsv`/`selected_block`/`bookmark_target` 读的都是它.行号槽的循环变量是**列表下标** `list_ix`,比行键小一个表头偏移——把它直接传给 `select_row` 或拿来和 `selection.top()` 比,点击"4"就会选中第 3 行的内容(§9 坑 10).
   - 单元格是选择单位:单击选中、`Shift` 单击扩成矩形、按住拖动继续扩;`Ctrl+C` 走 `selection_tsv()` 复制 TSV(`get_lines` 的窗口外那一截会被截断);状态栏左显示"已选 R 行 × C 列".
   - 表格模式**没有**自由文本拖选(与 `SelectableText` 互斥);`Ctrl+Shift+T` 或工具栏切回 `Text` 恢复原文选择.
-  - 点表头 = 选中列 + 底部「统计」;统计是一次整文件扫描(`text_ops::column_stats`),文本列给 Top 5,数字列给最小/中位/平均/最大 + 24 桶直方图.扫描期间 `busy = true` 且旧结果保留.
-  - 选中列的标记只有**底部一条横线**(`("th-rule", col)` 这个 absolute 子元素,1px `warning`),右侧那条列分隔线必须保持 `hairline`.别用 `border_b_1().border_color(accent)`:`border_color` 是四边共用一个颜色,右边线也会被染成琥珀色(§9 坑 11).顺带:用 border 画横线会让单元格内容盒少 1px,选中瞬间文字会跳一下.
-  - 底部面板是匹配/统计/书签三个标签,`bottom_open` 控制显隐;`clear-search` 这个 id 仍在关闭按钮上(测试用).
+  - 表头只显示列名与对齐方式,不响应点击:列统计已删除(整文件扫描太耗内存,统计另有工具),因此没有选中列,也没有表头下的横线.
+  - 底部面板是匹配/书签两个标签,`bottom_open` 控制显隐;`clear-search` 这个 id 仍在关闭按钮上(测试用).
 - **列筛选改变了"列表下标"的含义**.`filter.is_some()` 时 `list_len()` = 保留行数,`window_start` 是保留行下标,`line_at` 仍在列表空间;`absolute_row` 是唯一的翻译函数,行号槽/状态栏用 `line_number_at` 显示原文件行号.列表的行由 `load_filtered_window` 按字节偏移读取(`text_ops::read_lines_at_offsets`),不经过 `get_lines`,也不要求精确行号索引.
   - 筛选扫描(`text_ops::filter_file`)只保留 `line + offset`,上限 200 万行;UTF-16 直接拒绝.
   - `Esc` / 关闭条 = 清空筛选并回到当前保留行对应的原文件行;打开查找会先关筛选,两者不叠加.
@@ -259,12 +257,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 → 守卫:`scroll_top = (-offset().y)` 取正后再 `floor` + 取余;表头直接用 `offset().x`;行号槽统一用 `row = list_ix + offset` 做 `select_row` 与 `picked` 判据(`line` 只用于显示和书签比对,筛选时走 `absolute_row`).号列行数按视口高度算(见 §7).
 → 测试:`views::tests::the_frozen_numbers_track_their_rows_while_the_table_scrolls`(在 `0 / -24 / -100 / -1036` 四个位置逐行比 `("tgutter", ix)` 与 `("trow", ix+1)` 的 y,含亚行,差 >0.5px 即失败)、`the_frozen_header_follows_the_columns_sideways`(在四个横向偏移下比 `("th", col)` 与 `("cell", 1024+col)` 的 x)、`clicking_a_table_row_number_picks_that_row`(点 `("tgutter", 2)` 后断言 `selection.focus.row == 3`、`selection_tsv()` 是那一行的记录,并从 `painted_quads` 断言 wash 落在第 4 行/号 4 上而不是上面一行).三者都**取元素布局 bounds 或画出来的色块**,不是状态断言;把任一处改回去立即失败(报 `-24 时行号在 140px 而单元格在 92px` / `表头在 130px 而列在 30px` / `focus.row 是 2 期望 3`).
 
-**坑 11:选中表头时,右侧多出一条竖着的琥珀线.**
-表头单元格原来用 `border_b_1().border_color(accent)` 画选中横线.但 `border_color` 是**四边共用一个颜色**(GPUI 的 `border_style_methods!` 只生成一个 `border_color`,没有分边的 `border_b_color`),所以那条本来就存在的 `border_r_1` 列分隔线被一起染成了 `warning`:底部横线 + 右侧竖线两条标记.附带问题:多出来的 1px 底边会挤掉内容盒 1px,选中瞬间文字轻微上跳(实测单元格里的 absolute 子元素跟着从 y=90 挪到 89).
-→ 守卫:横线改成单元格的 absolute 子元素 `("th-rule", col)`,`left_0/right_0/bottom_0` + `h(px(1.))` + `bg(accent)`;单元格自己保持 `border_r_1().border_color(hairline)`,不再改边框颜色.
-→ 测试:`views::tests::a_picked_header_column_is_marked_by_a_bottom_rule_only`(点 `("th", 1)` 后:只有第 1 列有 `th-rule`、它 1px 高且贴单元格下沿、宽度≈列宽;并扫 `painted_quads` 断言列范围内没有高度 >2px 的 `warning` 色块).改回带边框的写法,该断言报 `found ["Bounds { … 152px × 54px }", …]`(27 逻辑像素高的整格琥珀块).
-
-**坑 12:自绘标题栏上线时的三个"静默"问题.**
+**坑 11:自绘标题栏上线时的三个"静默"问题.**
 (a) 图标空白:`gpui_kit::assets::Assets` 只打包 `default-icons.txt` 里那 106 个 lucide 图标,而 `IconName` 枚举覆盖全部 1800+.用到未打包的名字时 GPUI **什么都不画也不报错**(只有 debug 构建里 `warn_missing_icon` 会给一条 tracing 警告,而测试里没有订阅者).`icons/funnel.svg`、`icons/bookmark.svg`、`icons/corner-down-right.svg`、`icons/arrow-left-right.svg`、`icons/x.svg` 都不在默认集里.
 → 守卫:`src/assets.rs` 的 `Assets` 先答自己的四个图标、其余转交 kit;`main.rs` 换成 `peek::assets::Assets`.
 → 测试:`views::tests::the_title_bar_icons_are_bundled`(逐个 `Assets.load(path)`,缺一个就报路径).
@@ -274,6 +267,11 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 (c) `Esc` 落空:焦点在查找框里时,输入框自己的 `escape` 绑定先吃掉按键,`close_panel` 根本收不到(条容器上的 `on_key_down` 也救不了,焦点不在条里).
 → 守卫:打开下拉时 `focus_handle.focus(window, cx)`(弹层接管键盘),`close_panel` 第一件事是 `close_title_menu`.
 → 测试:`escape_closes_the_dropdown_before_the_strip`(直接派发 `CloseTab`,因为键位表在 `main.rs`、测试 harness 没装).
+
+**坑 12:选完分隔符,下面那一格亮起来(像 hover).**
+`title-menu-scrim` 只是一层透明的绝对 div,不加 `.occlude()` 时 GPUI 的命中测试会把**它下面的所有 hitbox 也列进去**:点击菜单项的那次 mouse-down 会一路走到网格,把光标下那个单元格 `select_cell` 了.于是分隔符换好了,同时某格带上了 `selection_wash`(以及行号槽那条),看起来像"内容被 hover".编码下拉看不出来,是因为重开文件时 `TabState::from_info` 把整张表的选区一起换掉了.
+→ 守卫:scrim 加 `.occlude()`(`HitboxBehavior::BlockMouse`),命中的 hitbox 列表在 scrim 处截断;顺带菜单打开期间网格也不再有 hover.
+→ 测试:`views::tests::picking_a_delimiter_does_not_press_the_cell_beneath_the_menu`(用宽列让菜单项正压在单元格上;点完后断言 `table.selection == None` 且 `painted_quads` 里没有 `selection_wash`).去掉 `.occlude()` 立即失败在 `table.selection`.
 
 ---
 
@@ -294,7 +292,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 | 行网格的样子(行高、行号列、命中高亮、拖选复制) | `views/main_view.rs`(`ROW_HEIGHT`、`GUTTER_WIDTH`、`line_grid`)+ `theme.rs` 的派生函数 |
 | 表格模式(表头、列宽、冻结行号、单元格选区) | `views/main_view.rs` 的 `table_area`/`table_header`/`table_list`/`table_gutter` + `app.rs` 的 `CellRange`/`table_header_offset` |
 | CSV 分隔符、切分、列宽与数字列判定 | `crates/peek-app/src/csv.rs`(纯函数,先加单测) |
-| 列统计(全文件扫描、Top 值、直方图) | `text_ops::column_stats` + `app.rs` 的 `start_column_stats`/`apply_column_stats` |
+| 列统计(全文件扫描、Top 值、直方图) | 已删除;统计改用外部工具 |
 | 书签(Alt+M / F2) | `app.rs` 的 `toggle_bookmark`/`step_bookmark` + 行号槽标记道 |
 | 列筛选(扫描、保留行号、关闭恢复) | `text_ops::filter_file` + `app.rs` 的 `start_filter`/`clear_filter`/`load_filtered_window` + `views/find_bar.rs` 的 Filter 行 |
 | 会话恢复/最近打开 | `src/session_state.rs` + `app.rs` 的 `session_snapshot`/`restore_session`;隐藏与托盘退出是同步保存点 |
@@ -333,11 +331,11 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 ## 13. 改完之后的验证清单
 
 ```bash
-cargo test -p peek            # 93 项,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
+cargo test -p peek            # 88 项,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
 cargo check -p peek --bins    # 只有一个来自 Windows 增量锁文件的环境噪音警告,不应有别的
 cargo run -p peek -- <一个 20 行内的文件>   # 短文件路径:CPU 应立刻归零
 cargo run -p peek -- <一个 GB 级文件>       # 滚到末尾、跳行、搜索、替换
-cargo run -p peek -- <一个 .csv>            # 表头/列宽、点表头看统计、框选 Ctrl+C 贴表格、Alt+M 书签、Ctrl+L 筛选;
+cargo run -p peek -- <一个 .csv>            # 表头/列宽、框选 Ctrl+C 贴表格、Alt+M 书签、Ctrl+L 筛选;
                                             # 再纵向滚几格(序号必须贴着内容)、拖横向条(表头必须跟着列左移)
 cargo run -p peek                          # 关窗再启动:应恢复上次的文件、位置、书签与视图
 ```

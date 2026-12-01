@@ -4,7 +4,6 @@
 //! caller decides whether it runs on the UI thread or in `background_spawn`.
 //! No `serde` boundary, no IPC, no `tauri::State`.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -266,144 +265,6 @@ pub fn replace_text(
   Ok(count)
 }
 
-/// Aggregate one column over the whole file for the bottom panel.
-///
-/// One sequential pass, decoding a line at a time so a multi-byte encoding
-/// cannot be cut in the middle of a character. `numeric_hint` comes from the
-/// header sample: numeric columns skip the distinct table, text columns keep it
-/// up to a cap. `cancel` is polled every 8k lines so a new request can stop this
-/// one instead of stacking two GB-sized reads.
-pub fn column_stats(
-  sessions: &mut SessionStore,
-  path: &Path,
-  encoding: Option<&str>,
-  column: usize,
-  delimiter: char,
-  has_header: bool,
-  numeric_hint: bool,
-  cancel: &AtomicBool,
-) -> anyhow::Result<csv::ColumnStats> {
-  let session = sessions.get_or_create(path, encoding)?;
-  let reader = session.reader.clone();
-  let name = reader.encoding().name();
-  if name.starts_with("UTF-16") {
-    anyhow::bail!("UTF-16 文件暂不支持列统计");
-  }
-  let is_utf8 = name == "UTF-8";
-  let data = reader.all_data();
-
-  let mut pos = 0usize;
-  let mut line_no = 0usize;
-  let mut total = 0usize;
-  let mut non_empty = 0usize;
-  let mut numeric_count = 0usize;
-  let mut sum = 0.0f64;
-  let mut min = f64::INFINITY;
-  let mut max = f64::NEG_INFINITY;
-  let mut numbers: Vec<f64> = Vec::new();
-  let mut distinct: HashMap<String, usize> = HashMap::new();
-  let mut distinct_truncated = false;
-
-  while pos < data.len() {
-    if line_no & 8191 == 0 && cancel.load(Ordering::Relaxed) {
-      anyhow::bail!("列统计已取消");
-    }
-    let rest = &data[pos..];
-    let end = rest
-      .iter()
-      .position(|byte| *byte == b'\n')
-      .map(|ix| pos + ix)
-      .unwrap_or(data.len());
-    let raw = &data[pos..end];
-    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
-    pos = end + 1;
-    line_no += 1;
-    if has_header && line_no == 1 {
-      continue;
-    }
-
-    let text = if is_utf8 {
-      String::from_utf8_lossy(raw)
-    } else {
-      reader.encoding().decode(raw).0
-    };
-    let cells = csv::split_line(&text, delimiter);
-    let value = cells
-      .get(column)
-      .map(|cell| cell.text.trim())
-      .unwrap_or("");
-    total += 1;
-    if value.is_empty() {
-      continue;
-    }
-    non_empty += 1;
-
-    if numeric_hint {
-      if let Some(number) = csv::parse_number(value) {
-        numeric_count += 1;
-        sum += number;
-        min = min.min(number);
-        max = max.max(number);
-        // A cap keeps a 30M-row file from turning its stats into a 240 MB Vec;
-        // beyond it the median is reported as approximate.
-        if numbers.len() < 2_000_000 {
-          numbers.push(number);
-        }
-      }
-    } else if let Some(count) = distinct.get_mut(value) {
-      *count += 1;
-    } else if distinct.len() < 100_000 {
-      distinct.insert(value.to_string(), 1);
-    } else {
-      distinct_truncated = true;
-    }
-  }
-
-  if numeric_hint && numeric_count > 0 {
-    numbers.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let median = if numbers.is_empty() {
-      0.0
-    } else if numbers.len() % 2 == 1 {
-      numbers[numbers.len() / 2]
-    } else {
-      (numbers[numbers.len() / 2 - 1] + numbers[numbers.len() / 2]) / 2.0
-    };
-    let mut buckets = [0u64; 24];
-    let span = max - min;
-    for value in &numbers {
-      let bucket = if span <= 0.0 {
-        0
-      } else {
-        (((value - min) / span) * 24.0).floor() as usize
-      }
-      .min(23);
-      buckets[bucket] += 1;
-    }
-    return Ok(csv::ColumnStats::Number {
-      non_empty,
-      total,
-      min,
-      median,
-      median_approx: numbers.len() < numeric_count,
-      mean: sum / numeric_count as f64,
-      max,
-      buckets,
-    });
-  }
-
-  let distinct_count = distinct.len();
-  let mut top: Vec<(String, usize)> = distinct.into_iter().collect();
-  top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-  top.truncate(5);
-  Ok(csv::ColumnStats::Text {
-    non_empty,
-    total,
-    distinct: distinct_count,
-    distinct_truncated,
-    top,
-  })
-}
-
 /// Rows kept by a column filter, in file order. `offsets` lets the grid load a
 /// window of kept rows without an exact line index; `lines` keeps the original
 /// numbering so the visible gutter still tells the truth.
@@ -416,8 +277,8 @@ pub struct FilterRows {
 
 /// Scan the file and keep the rows that satisfy every condition.
 ///
-/// Same line-by-line decoding as `column_stats`, so multi-byte encodings are
-/// not cut mid-character. Kept rows are capped: a filter that matches everything
+/// Lines are decoded one at a time, so multi-byte encodings are not cut
+/// mid-character. Kept rows are capped: a filter that matches everything
 /// in a GB file should be a narrower filter, not a 200 MB index.
 pub fn filter_file(
   sessions: &mut SessionStore,
@@ -694,56 +555,6 @@ NEEDLE");
     assert_eq!(info.encoding, "UTF-8");
     assert_eq!(info.line_count, 2);
     assert_eq!(info.size, 3);
-  }
-
-  #[test]
-  fn column_stats_counts_text_values_and_skips_the_header() {
-    let (_file, path) = temp_file("id,city\n1,上海\n2,上海\n3,杭州\n4,\n");
-    let mut sessions = SessionStore::new();
-    let cancel = AtomicBool::new(false);
-    let stats = column_stats(&mut sessions, &path, None, 1, ',', true, false, &cancel).unwrap();
-    match stats {
-      csv::ColumnStats::Text { non_empty, total, distinct, top, .. } => {
-        assert_eq!(total, 4, "four data rows");
-        assert_eq!(non_empty, 3, "the empty city is not counted");
-        assert_eq!(distinct, 2);
-        assert_eq!(top[0], ("上海".to_string(), 2));
-        assert_eq!(top[1], ("杭州".to_string(), 1));
-      }
-      other => panic!("expected text stats, got {other:?}"),
-    }
-  }
-
-  #[test]
-  fn column_stats_summarises_numbers_with_buckets() {
-    let (_file, path) = temp_file("id,amount\n1,10\n2,20\n3,30\n4,40\n");
-    let mut sessions = SessionStore::new();
-    let cancel = AtomicBool::new(false);
-    let stats = column_stats(&mut sessions, &path, None, 1, ',', true, true, &cancel).unwrap();
-    match stats {
-      csv::ColumnStats::Number { non_empty, min, median, mean, max, buckets, .. } => {
-        assert_eq!(non_empty, 4);
-        assert_eq!(min, 10.0);
-        assert_eq!(max, 40.0);
-        assert_eq!(median, 25.0);
-        assert_eq!(mean, 25.0);
-        assert_eq!(buckets.iter().sum::<u64>(), 4);
-      }
-      other => panic!("expected numeric stats, got {other:?}"),
-    }
-  }
-
-  #[test]
-  fn column_stats_honours_cancellation() {
-    let body: String = (0..20_000)
-      .map(|i| format!("{i},x\n"))
-      .collect();
-    let (_file, path) = temp_file(&body);
-    let mut sessions = SessionStore::new();
-    let cancel = AtomicBool::new(true);
-    let error = column_stats(&mut sessions, &path, None, 0, ',', true, false, &cancel)
-      .expect_err("a cancelled scan must not report stats");
-    assert!(error.to_string().contains("取消"));
   }
 
   #[test]

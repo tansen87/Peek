@@ -46,34 +46,8 @@ impl Columns {
   }
 }
 
-/// Detected aggregate for one column, shown in the bottom panel.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ColumnStats {
-  Text {
-    non_empty: usize,
-    total: usize,
-    distinct: usize,
-    /// True when the distinct count stopped at the cap.
-    distinct_truncated: bool,
-    /// The five most frequent values, descending.
-    top: Vec<(String, usize)>,
-  },
-  Number {
-    non_empty: usize,
-    total: usize,
-    min: f64,
-    median: f64,
-    /// True when the median came from the histogram rather than exact values.
-    median_approx: bool,
-    mean: f64,
-    max: f64,
-    /// Twenty-four buckets between `min` and `max`.
-    buckets: [u64; 24],
-  },
-}
-
 /// Candidates in tie-break order.
-const DELIMITERS: [char; 4] = [',', '\t', ';', '|'];
+const DELIMITERS: [char; 5] = [',', '\t', ';', '|', '^'];
 
 /// Pick the delimiter whose field count is the most consistent across the
 /// sample. Lines with a single field are ignored: a comma inside prose is not
@@ -436,6 +410,9 @@ mod tests {
     // Prose commas should not beat a real semicolon table.
     let rows = lines(&["name;note", "ana;one, two", "bob;three, four"]);
     assert_eq!(detect_delimiter(&rows), ';');
+
+    let rows = lines(&["a^b^c", "1^2^3"]);
+    assert_eq!(detect_delimiter(&rows), '^');
   }
 
   #[test]

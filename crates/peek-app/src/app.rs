@@ -14,7 +14,7 @@ use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::*;
 
-use crate::csv::{self, ColumnStats};
+use crate::csv;
 use crate::session::{format_size, SearchMatch, SessionStore, MAX_LINES_PER_REQUEST};
 use crate::session_state::{TabSnapshot, WorkspaceSnapshot};
 use crate::text_ops;
@@ -111,8 +111,6 @@ pub struct CsvTable {
   pub widths: Vec<f32>,
   pub numeric: Vec<bool>,
   pub selection: Option<CellRange>,
-  pub stats: Option<ColumnStats>,
-  pub stats_col: Option<usize>,
 }
 
 /// Which list the bottom strip is showing.
@@ -120,7 +118,6 @@ pub struct CsvTable {
 pub enum BottomTab {
   #[default]
   Matches,
-  Stats,
   Marks,
 }
 
@@ -270,9 +267,6 @@ pub struct PeekApp {
   /// Which list the bottom strip shows, and whether it is open at all.
   pub bottom_tab: BottomTab,
   pub bottom_open: bool,
-  /// True while a whole-file column scan is in flight; a second request waits
-  /// rather than racing the same session store.
-  pub stats_scanning: bool,
   /// Active column filter, if any. `window_start` then indexes kept rows
   /// instead of file rows; `absolute_row` is the only translation.
   pub filter: Option<FilterView>,
@@ -435,7 +429,6 @@ impl PeekApp {
       view_mode: ViewMode::Text,
       bottom_tab: BottomTab::Matches,
       bottom_open: false,
-      stats_scanning: false,
       filter: None,
       filter_scanning: false,
       filter_pending: None,
@@ -993,28 +986,21 @@ impl PeekApp {
       .active_tab()
       .map(|tab| !tab.marks.is_empty())
       .unwrap_or(false);
-    !self.matches.is_empty()
-      || self.stats_scanning
-      || self.table().and_then(|table| table.stats.as_ref()).is_some()
-      || marks
+    !self.matches.is_empty() || marks
   }
 
   /// The tab that can actually be drawn: a selected tab whose content is gone
   /// falls back to whatever still exists.
   pub fn resolved_bottom_tab(&self) -> BottomTab {
     let has_matches = !self.matches.is_empty();
-    let has_stats =
-      self.stats_scanning || self.table().and_then(|table| table.stats.as_ref()).is_some();
     let has_marks = self
       .active_tab()
       .map(|tab| !tab.marks.is_empty())
       .unwrap_or(false);
     match self.bottom_tab {
       BottomTab::Matches if has_matches => BottomTab::Matches,
-      BottomTab::Stats if has_stats => BottomTab::Stats,
       BottomTab::Marks if has_marks => BottomTab::Marks,
       _ if has_matches => BottomTab::Matches,
-      _ if has_stats => BottomTab::Stats,
       _ => BottomTab::Marks,
     }
   }
@@ -1034,8 +1020,6 @@ impl PeekApp {
           widths: columns.widths,
           numeric: columns.numeric,
           selection: None,
-          stats: None,
-          stats_col: None,
         };
         if let Some(tab) = self.tabs.get_mut(ix) {
           tab.csv = Some(table);
@@ -1250,120 +1234,6 @@ impl PeekApp {
     }
   }
 
-  /// Pick a column from the header and open its statistics.
-  pub fn select_column(&mut self, col: usize, window: &mut Window, cx: &mut Context<Self>) {
-    let Some(table) = self.table_mut() else { return };
-    if col >= table.names.len() {
-      return;
-    }
-    table.stats_col = Some(col);
-    self.bottom_tab = BottomTab::Stats;
-    self.bottom_open = true;
-    self.start_column_stats(col, window, cx);
-    cx.notify();
-  }
-
-  /// Start the whole-file column scan. One at a time: the session store is
-  /// moved into the scan, the same pattern the finder uses.
-  pub fn start_column_stats(&mut self, col: usize, window: &mut Window, cx: &mut Context<Self>) {
-    if self.stats_scanning {
-      return;
-    }
-    let Some(tab) = self.active_tab() else { return };
-    let Some(table) = tab.csv.as_ref() else { return };
-    let path = tab.path.clone();
-    let encoding = tab.encoding.to_string();
-    let delimiter = table.delimiter;
-    let has_header = table.has_header;
-    let numeric_hint = table.numeric.get(col).copied().unwrap_or(false);
-
-    let mut sessions = std::mem::take(&mut self.sessions);
-    self.stats_scanning = true;
-    self.busy = true;
-    self.status = "统计中".into();
-    cx.notify();
-    let scan_path = path.clone();
-
-    cx.spawn_in(window, async move |this, cx| {
-      let scanned = cx
-        .background_spawn(async move {
-          let cancel = std::sync::atomic::AtomicBool::new(false);
-          let result = text_ops::column_stats(
-            &mut sessions,
-            &scan_path,
-            Some(&encoding),
-            col,
-            delimiter,
-            has_header,
-            numeric_hint,
-            &cancel,
-          );
-          (sessions, result)
-        })
-        .await;
-
-      this
-        .update_in(cx, |this, _, cx| {
-          this.sessions = scanned.0;
-          this.stats_scanning = false;
-          this.busy = false;
-          match scanned.1 {
-            Ok(stats) => {
-              this.apply_column_stats(&path, col, stats);
-              this.status = SharedString::default();
-            }
-            Err(e) => this.status = format!("统计失败: {e}").into(),
-          }
-          cx.notify();
-        })
-        .ok();
-    })
-    .detach();
-  }
-
-  /// Blocking twin of the scan, for tests that should not own a dispatcher.
-  #[doc(hidden)]
-  pub fn column_stats_blocking(&mut self, col: usize, cx: &mut Context<Self>) -> anyhow::Result<()> {
-    let Some(tab) = self.active_tab() else {
-      return Ok(());
-    };
-    let path = tab.path.clone();
-    let encoding = tab.encoding.to_string();
-    let table = tab.csv.as_ref().ok_or_else(|| anyhow::anyhow!("no table"))?;
-    let delimiter = table.delimiter;
-    let has_header = table.has_header;
-    let numeric_hint = table.numeric.get(col).copied().unwrap_or(false);
-    let mut sessions = std::mem::take(&mut self.sessions);
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let result = text_ops::column_stats(
-      &mut sessions,
-      &path,
-      Some(&encoding),
-      col,
-      delimiter,
-      has_header,
-      numeric_hint,
-      &cancel,
-    );
-    self.sessions = sessions;
-    if let Ok(stats) = &result {
-      self.apply_column_stats(&path, col, stats.clone());
-      self.bottom_open = true;
-      self.bottom_tab = BottomTab::Stats;
-    }
-    cx.notify();
-    result.map(|_| ())
-  }
-
-  fn apply_column_stats(&mut self, path: &Path, col: usize, stats: ColumnStats) {
-    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == path) {
-      if let Some(table) = tab.csv.as_mut() {
-        table.stats = Some(stats);
-        table.stats_col = Some(col);
-      }
-    }
-  }
-
   /// Pick a delimiter from the title bar; a manual choice wins over detection
   /// until the tab is reopened.
   pub fn set_delimiter(&mut self, next: char, window: &mut Window, cx: &mut Context<Self>) {
@@ -1374,8 +1244,6 @@ impl PeekApp {
     let Some(table) = self.table_mut() else { return };
     table.delimiter = next;
     table.selection = None;
-    table.stats = None;
-    table.stats_col = None;
     let sample: Vec<String> = self.lines.iter().take(500).cloned().collect();
     if let Some(columns) = csv::analyze_with(&sample, Some(next)) {
       let Some(table) = self.table_mut() else { return };
@@ -1447,9 +1315,6 @@ impl PeekApp {
     let query = self.filter_query.read(cx).value().trim().to_string();
     if query.is_empty() {
       self.clear_filter(window, cx);
-      return;
-    }
-    if self.stats_scanning {
       return;
     }
     if self.filter_scanning {
@@ -1745,6 +1610,7 @@ pub fn delimiter_label(delimiter: char) -> &'static str {
     '\t' => "制表符",
     ';' => "分号",
     '|' => "竖线",
+    '^' => "尖号",
     _ => "分隔符",
   }
 }

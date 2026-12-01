@@ -15,7 +15,7 @@ use gpui_kit::{
   px, size,
 };
 
-use crate::app::{BottomTab, Panel, PeekApp, TitleMenu};
+use crate::app::{Panel, PeekApp, TitleMenu};
 use crate::views::main_view::TITLE_BAR_HEIGHT;
 use gpui_kit::assets::IconName as UiIcon;
 
@@ -1567,96 +1567,6 @@ fn bookmarks_mark_a_row_and_step_between_marks(cx: &mut TestAppContext) {
   teardown(&mut cx);
 }
 
-/// Column statistics run over the whole file and land in the shared bottom
-/// strip, which switches to the 统计 tab.
-#[gpui_kit::test]
-fn column_statistics_fill_the_bottom_panel(cx: &mut TestAppContext) {
-  let dir = temp_dir();
-  let path = dir.path().join("stats.csv");
-  std::fs::write(
-    &path,
-    "id,status,amount\n1,paid,10\n2,paid,20\n3,open,30\n4,paid,40\n",
-  )
-  .unwrap();
-
-  let (app, mut cx) = boot(cx);
-  open(&app, &mut cx, &path);
-  app.update_in(&mut cx, |app, _, cx| {
-    app.column_stats_blocking(1, cx).expect("text stats");
-  });
-  app.update(&mut cx, |app, _| {
-    assert_eq!(app.bottom_tab, BottomTab::Stats);
-    assert!(app.bottom_open);
-    match app.table().and_then(|table| table.stats.as_ref()) {
-      Some(crate::csv::ColumnStats::Text { top, .. }) => {
-        assert_eq!(top[0], ("paid".to_string(), 3));
-      }
-      other => panic!("expected text statistics, got {other:?}"),
-    }
-  });
-
-  cx.update(|window, cx| {
-    let _ = window.draw(cx);
-  });
-  assert!(
-    cx.update(|window, _| window.try_find(("stat", 0usize)).is_some()),
-    "the top-values row is painted"
-  );
-
-  app.update_in(&mut cx, |app, _, cx| {
-    app.column_stats_blocking(2, cx).expect("numeric stats");
-  });
-  app.update(&mut cx, |app, _| {
-    match app.table().and_then(|table| table.stats.as_ref()) {
-      Some(crate::csv::ColumnStats::Number { min, max, .. }) => {
-        assert_eq!(*min, 10.0);
-        assert_eq!(*max, 40.0);
-      }
-      other => panic!("expected numeric statistics, got {other:?}"),
-    }
-  });
-  teardown(&mut cx);
-}
-
-/// Clicking a header is the whole entry point for statistics: it selects the
-/// column, opens the panel and starts the scan on the background executor.
-#[gpui_kit::test]
-fn clicking_a_header_scans_that_column(cx: &mut TestAppContext) {  let dir = temp_dir();
-  let path = dir.path().join("header.csv");
-  std::fs::write(
-    &path,
-    "id,status,amount\n1,paid,10\n2,paid,20\n3,open,30\n4,paid,40\n",
-  )
-  .unwrap();
-
-  let (app, mut cx) = boot(cx);
-  open(&app, &mut cx, &path);
-  cx.update(|window, cx| {
-    let _ = window.draw(cx);
-  });
-
-  cx.update(|window, cx| window.click(("th", 1usize), cx));
-  settle(&app, &mut cx, |app| {
-    app.table().and_then(|table| table.stats.as_ref()).is_some()
-  });
-
-  app.update(&mut cx, |app, _| {
-    assert_eq!(
-      app.bottom_tab,
-      BottomTab::Stats,
-      "the panel follows the header click"
-    );
-    assert_eq!(
-      app.table().and_then(|table| table.stats_col),
-      Some(1),
-      "the clicked column is the one with statistics"
-    );
-    assert!(!app.stats_scanning, "the scan finished");
-    assert!(!app.busy, "and released the window lock");
-  });
-  teardown(&mut cx);
-}
-
 /// Filtering narrows the grid but keeps the file's line numbers, and closing
 /// the strip restores the full file instead of leaving a half-view.
 #[gpui_kit::test]
@@ -1958,93 +1868,6 @@ fn clicking_a_table_row_number_picks_that_row(cx: &mut TestAppContext) {
   teardown(&mut cx);
 }
 
-/// Picking a column marks it with a rule under its name — and with nothing else.
-///
-/// `border_color` is one colour for all four edges, so the accent bottom border
-/// also recoloured the column separator: the picked header grew an amber line
-/// down its right side. The rule is a child now, so the only accent on the
-/// header is the horizontal one.
-#[gpui_kit::test]
-fn a_picked_header_column_is_marked_by_a_bottom_rule_only(cx: &mut TestAppContext) {
-  use gpui_kit::component::ActiveTheme as _;
-
-  let dir = temp_dir();
-  let path = dir.path().join("header-rule.csv");
-  std::fs::write(&path, "id,customer,amount\n1,a,10\n2,b,20\n").unwrap();
-
-  let (app, mut cx) = boot(cx);
-  open(&app, &mut cx, &path);
-  cx.update(|window, cx| {
-    let _ = window.draw(cx);
-  });
-  assert!(
-    cx.update(|window, _| window.try_find(("th-rule", 1usize)).is_none()),
-    "no column is picked yet"
-  );
-
-  cx.update(|window, cx| window.click(("th", 1usize), cx));
-  cx.update(|window, cx| {
-    let _ = window.draw(cx);
-  });
-
-  let cell = cx.update(|window, _| window.find(("th", 1usize)).bounds());
-  let rule = cx
-    .update(|window, _| window.try_find(("th-rule", 1usize)).map(|e| e.bounds()))
-    .expect("the picked column carries a rule");
-  for col in [0usize, 2] {
-    assert!(
-      cx.update(|window, _| window.try_find(("th-rule", col)).is_none()),
-      "only the picked column is marked, col {col} has a rule too"
-    );
-  }
-
-  // Nothing tall enough to be a vertical line is painted in the accent colour
-  // over the column — that is the edge the reader complained about.
-  let accent = cx.update(|_, cx| gpui_kit::Background::from(cx.theme().warning));
-  let scale = cx.update(|window, _| window.scale_factor());
-  let tall_accent: Vec<String> = cx.update(|window, _| {
-    let left = f32::from(cell.origin.x) * scale;
-    let right = f32::from(cell.right()) * scale;
-    window
-      .painted_quads()
-      .iter()
-      .filter(|quad| quad.background == accent)
-      .filter(|quad| quad.bounds.size.height.0 / scale > 2.0)
-      .filter(|quad| {
-        let x = quad.bounds.origin.x.0;
-        x >= left - 1.0 && x <= right + 1.0
-      })
-      .map(|quad| format!("{:?}", quad.bounds))
-      .collect()
-  });
-  assert!(
-    tall_accent.is_empty(),
-    "the picked header must not paint a vertical accent bar, found {tall_accent:?}"
-  );
-
-  // The rule is the cell's width, one pixel tall, sitting on the bottom edge.
-  assert!(
-    (f32::from(rule.bottom()) - f32::from(cell.bottom())).abs() < 0.5,
-    "the rule sits on the bottom edge: rule {:?} cell {:?}",
-    rule,
-    cell
-  );
-  assert!(
-    (f32::from(rule.size.height) - 1.0).abs() < 0.5,
-    "the rule is a hairline, got {:?}",
-    rule.size.height
-  );
-  assert!(
-    (f32::from(rule.origin.x) - f32::from(cell.origin.x)).abs() < 0.5
-      && f32::from(rule.size.width) >= f32::from(cell.size.width) - 2.0,
-    "the rule spans the column: rule {:?} cell {:?}",
-    rule,
-    cell
-  );
-
-  teardown(&mut cx);
-}
-
 /// The title bar is one row: the document on the left, then the actions, the two
 /// dropdowns and the window buttons — all inside 36px, with nothing spilling into
 /// the tab strip below it.
@@ -2247,3 +2070,58 @@ fn the_title_bar_icons_are_bundled(cx: &mut TestAppContext) {
     );
   }
 }
+
+/// Picking a delimiter from the title-bar dropdown must stop at the menu: the
+/// click used to reach the table cell underneath it, leaving a selection wash
+/// on that cell (the "content lights up after switching delimiter" report).
+#[gpui_kit::test]
+fn picking_a_delimiter_does_not_press_the_cell_beneath_the_menu(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("menu-click.csv");
+  // Wide columns: the menu rows hang over real cells, not over the empty area
+  // to the right of a narrow table.
+  let long = "x".repeat(90);
+  let header: Vec<String> = (0..12).map(|ix| format!("c{ix}")).collect();
+  let mut body = header.join(",") + "\n";
+  for row in 1..=4 {
+    let cells: Vec<String> = (0..12)
+      .map(|ix| if ix == 0 { row.to_string() } else { long.clone() })
+      .collect();
+    body.push_str(&cells.join(","));
+    body.push('\n');
+  }
+  std::fs::write(&path, body).unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  cx.update(|window, cx| window.click("delimiter", cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  cx.update(|window, cx| window.click(("menu-delimiter", 1usize), cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  app.update(&mut cx, |app, _| {
+    let table = app.table().expect("still a table");
+    assert_eq!(table.delimiter, '\t', "the pick took effect");
+    assert_eq!(table.selection, None, "the click ended at the menu, not the cell");
+  });
+
+  let wash = cx.update(|_, cx| gpui_kit::Background::from(crate::theme::selection_wash(cx)));
+  let painted = cx.update(|window, _| {
+    window
+      .painted_quads()
+      .iter()
+      .filter(|quad| quad.background == wash)
+      .count()
+  });
+  assert_eq!(painted, 0, "no cell carries a selection wash after the pick");
+  teardown(&mut cx);
+}
+

@@ -50,9 +50,9 @@ fn results_default_height() -> Pixels {
   px(RESULTS_HEADER + RESULT_ROWS as f32 * ROW_HEIGHT)
 }
 
-/// The four delimiters the table can be split on, in the order the menu lists
+/// The five delimiters the table can be split on, in the order the menu lists
 /// them.
-const DELIMITERS: [char; 4] = [',', '\t', ';', '|'];
+const DELIMITERS: [char; 5] = [',', '\t', ';', '|', '^'];
 
 /// The encodings offered in the title bar's menu. The full list is nineteen
 /// long and lives in the dialog behind "更多编码…", which can be searched.
@@ -73,6 +73,7 @@ fn delimiter_glyph(delimiter: char) -> &'static str {
     '\t' => "\\t",
     ';' => ";",
     '|' => "|",
+    '^' => "^",
     _ => "?",
   }
 }
@@ -276,7 +277,9 @@ impl PeekApp {
       .child(self.status_bar(window, cx))
       // A dropdown is drawn after everything else, in window coordinates: the
       // scrim catches the next click, the popup hangs under its trigger. Both are
-      // absolute children of the root, so the later one paints on top.
+      // absolute children of the root, so the later one paints on top. The scrim
+      // occludes: without it the click that picks a menu row also lands on the
+      // cell underneath (a table cell has a mouse-down handler), selecting it.
       .when(self.title_menu.is_some(), |this| {
         this.child(
           div()
@@ -286,6 +289,7 @@ impl PeekApp {
             .left(px(0.))
             .right(px(0.))
             .bottom(px(0.))
+            .occlude()
             .on_mouse_down(
               MouseButton::Left,
               cx.listener(|this, _, window, cx| this.close_title_menu(window, cx)),
@@ -521,7 +525,7 @@ impl PeekApp {
         Button::new("theme")
           .ghost()
           .small()
-          .icon(if is_dark { UiIcon::Sun } else { UiIcon::Moon })
+          .icon(if is_dark { UiIcon::Moon } else { UiIcon::Sun })
           .tooltip("切换主题 · Ctrl+T")
           .on_click(cx.listener(|_, _, _, cx| {
             theme::toggle(cx);
@@ -1086,7 +1090,6 @@ impl PeekApp {
     let names = table.names.clone();
     let widths = table.widths.clone();
     let numeric = table.numeric.clone();
-    let selected = table.stats_col;
     // `offset()` is already the translation the list applies to its items, so
     // it is the value to use here, not its negation. With the sign reversed the
     // header walked right while the columns walked left, which reads as "the
@@ -1096,14 +1099,10 @@ impl PeekApp {
     let hairline = theme::hairline(cx);
     let bg = cx.theme().muted;
     let muted = cx.theme().muted_foreground;
-    let fg = cx.theme().foreground;
-    let hover = cx.theme().list_hover;
-    let accent = cx.theme().warning;
 
     let headers = names.iter().enumerate().map(|(col, name)| {
       let width = widths.get(col).copied().unwrap_or(96.0);
       let is_numeric = numeric.get(col).copied().unwrap_or(false);
-      let on = selected == Some(col);
       h_flex()
         .id(("th", col))
         .test_support()
@@ -1113,39 +1112,15 @@ impl PeekApp {
         .relative()
         .px_2()
         .when(is_numeric, |this| this.justify_end())
-        .when(on, |this| this.bg(hover))
         .border_r_1()
         .border_color(hairline)
-        // The picked column is marked by a rule under its name, and by nothing
-        // else. `border_color` colours all four edges at once, so asking for an
-        // accent `border_b` also turned the column separator orange: a vertical
-        // highlight down the right edge that read as a second, wrong marker. The
-        // rule is a child instead, which also keeps the cell from losing a pixel
-        // of content box (a border eats into it) the moment it is picked.
-        .when(on, |this| {
-          this.child(
-            div()
-              .id(("th-rule", col))
-              .test_support()
-              .absolute()
-              .left_0()
-              .right_0()
-              .bottom_0()
-              .h(px(1.))
-              .bg(accent),
-          )
-        })
-        .on_mouse_down(
-          MouseButton::Left,
-          cx.listener(move |this, _, window, cx| this.select_column(col, window, cx)),
-        )
         .child(
           div()
             .overflow_hidden()
             .whitespace_nowrap()
             .text_ellipsis()
             .text_size(px(12.))
-            .text_color(if on { fg } else { muted })
+            .text_color(muted)
             .child(name.clone()),
         )
     });
@@ -1495,9 +1470,9 @@ impl PeekApp {
       .into_any_element()
   }
 
-  /// The bottom strip: matches, column statistics and bookmarks share one
-  /// header and one resizable panel, because they answer the same question —
-  /// "what else is in this file" — and never need to be open together.
+  /// The bottom strip: matches and bookmarks share one header and one
+  /// resizable panel, because they answer the same question — "what else is in
+  /// this file" — and never need to be open together.
   fn bottom_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
     let muted = cx.theme().muted_foreground;
     let fg = cx.theme().foreground;
@@ -1508,8 +1483,6 @@ impl PeekApp {
     let active = self.resolved_bottom_tab();
     let matches_count = self.total_matches;
     let has_matches = !self.matches.is_empty();
-    let has_stats =
-      self.stats_scanning || self.table().and_then(|table| table.stats.as_ref()).is_some();
     let marks_count = self
       .active_tab()
       .map(|tab| tab.marks.len())
@@ -1518,7 +1491,6 @@ impl PeekApp {
 
     let body = match active {
       crate::app::BottomTab::Matches => self.matches_body(cx),
-      crate::app::BottomTab::Stats => self.stats_body(cx),
       crate::app::BottomTab::Marks => self.marks_body(cx),
     };
 
@@ -1559,31 +1531,6 @@ impl PeekApp {
                   cx.notify();
                 }))
                 .child(SharedString::from(format!("匹配 {matches_count}"))),
-            )
-          })
-          .when(has_stats, |this| {
-            this.child(
-              div()
-                .id("btab-stats")
-                .h_full()
-                .px_2()
-                .flex()
-                .items_center()
-                .text_size(px(12.))
-                .text_color(if active == crate::app::BottomTab::Stats {
-                  fg
-                } else {
-                  muted
-                })
-                .when(active == crate::app::BottomTab::Stats, |this| {
-                  this.bg(hover).border_b_1().border_color(accent)
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                  this.bottom_tab = crate::app::BottomTab::Stats;
-                  this.bottom_open = true;
-                  cx.notify();
-                }))
-                .child(SharedString::from("统计")),
             )
           })
           .when(has_marks, |this| {
@@ -1696,220 +1643,6 @@ impl PeekApp {
       .into_any_element()
   }
 
-  fn stats_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
-    let muted = cx.theme().muted_foreground;
-    let fg = cx.theme().foreground;
-    let mono = cx.theme().mono_font_family.clone();
-    let track = cx.theme().foreground.opacity(0.06);
-    let bar = cx.theme().warning.opacity(0.55);
-    let hairline = theme::hairline(cx);
-
-    let Some(table) = self.table() else {
-      return div().into_any_element();
-    };
-    let title = table
-      .names
-      .get(table.stats_col.unwrap_or(0))
-      .cloned()
-      .unwrap_or_default();
-    let Some(stats) = table.stats.clone() else {
-      return div()
-        .h_full()
-        .px_3()
-        .flex()
-        .items_center()
-        .child(
-          div()
-            .text_size(px(12.))
-            .text_color(muted)
-            .child(SharedString::from("统计中…")),
-        )
-        .into_any_element();
-    };
-
-    match stats {
-      crate::csv::ColumnStats::Text {
-        non_empty,
-        total,
-        distinct,
-        distinct_truncated,
-        top,
-      } => {
-        let distinct_text = if distinct_truncated {
-          format!("{distinct}+")
-        } else {
-          distinct.to_string()
-        };
-        let summary = format!(
-          "{title} · 非空 {non_empty} / {total} · 唯一 {distinct_text} · 空值 {}",
-          total.saturating_sub(non_empty)
-        );
-        let max_count = top.iter().map(|(_, count)| *count).max().unwrap_or(1).max(1);
-        let rows = top.into_iter().enumerate().map(|(ix, (value, count))| {
-          let ratio = count as f32 / max_count as f32;
-          let share = if total == 0 {
-            0.0
-          } else {
-            count as f32 * 100.0 / total as f32
-          };
-          h_flex()
-            .id(("stat", ix))
-            .test_support()
-            .h(px(ROW_HEIGHT))
-            .px_3()
-            .gap_3()
-            .items_center()
-            .child(
-              div()
-                .w(px(120.))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(px(12.))
-                .child(SharedString::from(value)),
-            )
-            .child(
-              div().w(px(240.)).h(px(4.)).bg(track).child(
-                div()
-                  .w(px(240.0 * ratio))
-                  .h(px(4.))
-                  .bg(bar),
-              ),
-            )
-            .child(
-              div()
-                .w(px(88.))
-                .text_right()
-                .font_family(mono.clone())
-                .text_size(px(11.5))
-                .text_color(fg)
-                .child(SharedString::from(count.to_string())),
-            )
-            .child(
-              div()
-                .w(px(48.))
-                .text_right()
-                .font_family(mono.clone())
-                .text_size(px(11.5))
-                .text_color(muted)
-                .child(SharedString::from(format!("{share:.1}%"))),
-            )
-            .into_any_element()
-        });
-
-        v_flex()
-          .w_full()
-          .h_full()
-          .child(
-            h_flex()
-              .h(px(ROW_HEIGHT))
-              .px_3()
-              .items_center()
-              .child(
-                div()
-                  .text_size(px(11.))
-                  .text_color(muted)
-                  .child(SharedString::from(summary)),
-              ),
-          )
-          .children(rows)
-          .into_any_element()
-      }
-      crate::csv::ColumnStats::Number {
-        non_empty,
-        total,
-        min,
-        median,
-        median_approx,
-        mean,
-        max,
-        buckets,
-      } => {
-        let summary = format!(
-          "{title} · 非空 {non_empty} / {total} · 最小 {min:.2} · 中位 {}{median:.2} · 平均 {mean:.2} · 最大 {max:.2}",
-          if median_approx { "≈" } else { "" }
-        );
-        let max_bucket = buckets.iter().copied().max().unwrap_or(0).max(1);
-        let bars = buckets.iter().enumerate().map(|(ix, count)| {
-          let height = (*count as f32 / max_bucket as f32) * 64.0;
-          v_flex()
-            .id(("bucket", ix))
-            .test_support()
-            .flex_1()
-            .h_full()
-            .justify_end()
-            .items_center()
-            .child(
-              div()
-                .w(px(8.))
-                .h(px(height.max(1.0)))
-                .bg(bar),
-            )
-        });
-        let mid = (min + max) / 2.0;
-
-        v_flex()
-          .w_full()
-          .h_full()
-          .child(
-            h_flex()
-              .h(px(ROW_HEIGHT))
-              .px_3()
-              .items_center()
-              .child(
-                div()
-                  .text_size(px(11.))
-                  .text_color(muted)
-                  .child(SharedString::from(summary)),
-              ),
-          )
-          .child(
-            h_flex()
-              .h(px(72.))
-              .px_3()
-              .items_end()
-              .gap_1()
-              .border_b_1()
-              .border_color(hairline)
-              .children(bars),
-          )
-          .child(
-            h_flex()
-              .h(px(18.))
-              .px_3()
-              .items_center()
-              .child(
-                div()
-                  .flex_1()
-                  .text_size(px(10.))
-                  .font_family(mono.clone())
-                  .text_color(muted)
-                  .child(SharedString::from(format!("{min:.0}"))),
-              )
-              .child(
-                div()
-                  .flex_1()
-                  .text_center()
-                  .text_size(px(10.))
-                  .font_family(mono.clone())
-                  .text_color(muted)
-                  .child(SharedString::from(format!("{mid:.0}"))),
-              )
-              .child(
-                div()
-                  .flex_1()
-                  .text_right()
-                  .text_size(px(10.))
-                  .font_family(mono.clone())
-                  .text_color(muted)
-                  .child(SharedString::from(format!("{max:.0}"))),
-              ),
-          )
-          .into_any_element()
-      }
-    }
-  }
-
   fn marks_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
     let muted = cx.theme().muted_foreground;
     let mono = cx.theme().mono_font_family.clone();
@@ -1984,7 +1717,6 @@ impl PeekApp {
     // left slot while it exists; the status message returns when it is cleared.
     let status_text: SharedString = match self.selection_summary() {
       Some(summary) => summary.into(),
-      None if self.stats_scanning => "统计中".into(),
       None if busy => "查找中".into(),
       None => status,
     };
