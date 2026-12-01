@@ -14,7 +14,9 @@ use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::*;
 
+use crate::csv::{self, ColumnStats};
 use crate::session::{format_size, SearchMatch, SessionStore, MAX_LINES_PER_REQUEST};
+use crate::session_state::{TabSnapshot, WorkspaceSnapshot};
 use crate::text_ops;
 
 /// One open file. `info` is the reopened truth after any replace.
@@ -24,6 +26,12 @@ pub struct TabState {
   pub size_text: SharedString,
   pub encoding: SharedString,
   pub line_count: usize,
+  /// Present when the file was opened as a table. `None` means the plain text
+  /// grid, which is also what a non-CSV file always uses.
+  pub csv: Option<CsvTable>,
+  /// Bookmarked lines, 1-based, sorted ascending. A mark is a row, not a cell:
+  /// in a CSV one row is one record.
+  pub marks: Vec<usize>,
 }
 
 impl TabState {
@@ -34,8 +42,86 @@ impl TabState {
       size_text: format_size(info.size).into(),
       encoding: info.encoding.clone().into(),
       line_count: info.line_count,
+      csv: None,
+      marks: Vec::new(),
     }
   }
+}
+
+/// How the grid paints the loaded window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ViewMode {
+  #[default]
+  Text,
+  Table,
+}
+
+/// One cell address in the grid. `row` is the absolute 0-based line index.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CellPos {
+  pub row: usize,
+  pub col: usize,
+}
+
+/// A rectangular cell selection: the cell the drag started on and the one it
+/// ended on. Either corner may be the top-left, so everything goes through
+/// `top/left/bottom/right`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CellRange {
+  pub anchor: CellPos,
+  pub focus: CellPos,
+}
+
+impl CellRange {
+  pub fn new(anchor: CellPos, focus: CellPos) -> Self {
+    Self { anchor, focus }
+  }
+
+  pub fn top(&self) -> usize {
+    self.anchor.row.min(self.focus.row)
+  }
+  pub fn bottom(&self) -> usize {
+    self.anchor.row.max(self.focus.row)
+  }
+  pub fn left(&self) -> usize {
+    self.anchor.col.min(self.focus.col)
+  }
+  pub fn right(&self) -> usize {
+    self.anchor.col.max(self.focus.col)
+  }
+  pub fn rows(&self) -> usize {
+    self.bottom() - self.top() + 1
+  }
+  pub fn cols(&self) -> usize {
+    self.right() - self.left() + 1
+  }
+  pub fn contains(&self, row: usize, col: usize) -> bool {
+    row >= self.top() && row <= self.bottom() && col >= self.left() && col <= self.right()
+  }
+}
+
+/// The table half of a tab: what the header says, how wide each column is, and
+/// which cells are selected. Parsing is not cached here — rows are split from
+/// the loaded window on demand.
+#[derive(Clone)]
+pub struct CsvTable {
+  pub delimiter: char,
+  pub has_header: bool,
+  pub names: Vec<SharedString>,
+  pub widths: Vec<f32>,
+  pub numeric: Vec<bool>,
+  pub selection: Option<CellRange>,
+  pub stats: Option<ColumnStats>,
+  pub stats_col: Option<usize>,
+}
+
+/// Which list the bottom strip is showing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BottomTab {
+  #[default]
+  Matches,
+  Stats,
+  Marks,
 }
 
 /// Which panel is on screen. The React build had five independent booleans
@@ -49,7 +135,20 @@ pub enum Panel {
   Find,
   Replace,
   Goto,
+  Filter,
   Encoding,
+}
+
+/// One column-filter result: which rows survived, and where their bytes start.
+///
+/// The rows keep their original 0-based line numbers; `offsets` is what lets a
+/// window load without an exact line index. The filter is view state, not file
+/// state, so it is not persisted.
+pub struct FilterView {
+  pub query: String,
+  pub lines: Vec<u32>,
+  pub offsets: Vec<u64>,
+  pub total: usize,
 }
 
 impl Panel {
@@ -124,6 +223,7 @@ pub struct PeekApp {
   pub query: Entity<InputState>,
   pub replacement: Entity<InputState>,
   pub goto_line: Entity<InputState>,
+  pub filter_query: Entity<InputState>,
   pub encoding_select: Entity<SelectState<SearchableVec<EncodingItem>>>,
 
   pub case_sensitive: bool,
@@ -136,6 +236,27 @@ pub struct PeekApp {
   pub current_match: usize,
 
   pub panel: Panel,
+  /// Grid presentation for the active tab. CSV files open in `Table`; the
+  /// toolbar switch is the escape hatch back to raw lines.
+  pub view_mode: ViewMode,
+  /// Which list the bottom strip shows, and whether it is open at all.
+  pub bottom_tab: BottomTab,
+  pub bottom_open: bool,
+  /// True while a whole-file column scan is in flight; a second request waits
+  /// rather than racing the same session store.
+  pub stats_scanning: bool,
+  /// Active column filter, if any. `window_start` then indexes kept rows
+  /// instead of file rows; `absolute_row` is the only translation.
+  pub filter: Option<FilterView>,
+  /// True while a filter scan holds the session store.
+  pub filter_scanning: bool,
+  /// Latest query typed during a scan; it runs when the current one finishes.
+  pub filter_pending: Option<String>,
+
+  /// Recently opened paths, newest first, restored from the workspace file.
+  pub recent: Vec<PathBuf>,
+  /// A tab to put back after its file opens (marks, line, view mode).
+  pub pending_restore: Option<TabSnapshot>,
   /// Row whose line number was clicked, as a 0-based grid row. It is the
   /// "selected line" of a text editor: drawn with the selection wash and copied
   /// by `Ctrl+C` when no text is selected. Clicking text clears it, because the
@@ -175,6 +296,8 @@ pub struct PeekApp {
   _change_query: Subscription,
   _enter_replace: Subscription,
   _enter_goto: Subscription,
+  _change_filter: Subscription,
+  _enter_filter: Subscription,
   _encoding_pick: Subscription,
 }
 
@@ -187,7 +310,10 @@ impl Panel {
   /// of height and leaves the grid usable. Encoding rewrites the whole session
   /// from a list, happens once per file, and stays a dialog.
   pub fn is_strip(self) -> bool {
-    matches!(self, Panel::Find | Panel::Replace | Panel::Goto)
+    matches!(
+      self,
+      Panel::Find | Panel::Replace | Panel::Goto | Panel::Filter
+    )
   }
 }
 
@@ -196,6 +322,7 @@ impl PeekApp {
     let query = cx.new(|cx| InputState::new(window, cx).placeholder("查找"));
     let replacement = cx.new(|cx| InputState::new(window, cx).placeholder("替换"));
     let goto_line = cx.new(|cx| InputState::new(window, cx).placeholder("行号"));
+    let filter_query = cx.new(|cx| InputState::new(window, cx).placeholder("筛选：列名:值"));
 
     let encoding_select = cx.new(|cx| {
       SelectState::new(SearchableVec::new(encoding_options()), None, window, cx)
@@ -243,6 +370,20 @@ impl PeekApp {
         }
       },
     );
+    // Typing narrows the grid as it goes; Enter is the explicit commit. A scan
+    // already in flight records the newest query and reruns it when it returns.
+    let change_filter =
+      cx.subscribe_in(&filter_query, window, |this, _, event: &InputEvent, window, cx| {
+        if matches!(event, InputEvent::Change) {
+          this.start_filter(window, cx);
+        }
+      });
+    let enter_filter =
+      cx.subscribe_in(&filter_query, window, |this, _, event: &InputEvent, window, cx| {
+        if matches!(event, InputEvent::PressEnter { .. }) {
+          this.start_filter(window, cx);
+        }
+      });
 
     Self {
       focus_handle: cx.focus_handle(),
@@ -253,6 +394,7 @@ impl PeekApp {
       query,
       replacement,
       goto_line,
+      filter_query,
       encoding_select,
       case_sensitive: false,
       use_regex: false,
@@ -260,6 +402,15 @@ impl PeekApp {
       total_matches: 0,
       current_match: 0,
       panel: Panel::None,
+      view_mode: ViewMode::Text,
+      bottom_tab: BottomTab::Matches,
+      bottom_open: false,
+      stats_scanning: false,
+      filter: None,
+      filter_scanning: false,
+      filter_pending: None,
+      recent: Vec::new(),
+      pending_restore: None,
       selected_row: None,
       busy: false,
       searching: false,
@@ -273,6 +424,8 @@ impl PeekApp {
       _change_query: change_query,
       _enter_replace: enter_replace,
       _enter_goto: enter_goto,
+      _change_filter: change_filter,
+      _enter_filter: enter_filter,
       _encoding_pick: encoding_pick,
     }
   }
@@ -289,18 +442,48 @@ impl PeekApp {
     self.active.is_some()
   }
 
-  /// How many rows the list should claim.
+  /// How many rows the list should claim. With a filter it is the number of
+  /// kept rows; otherwise the file's line count.
   pub fn list_len(&self) -> usize {
+    if let Some(filter) = &self.filter {
+      return filter.lines.len();
+    }
     match self.active_tab() {
       Some(tab) => tab.line_count.max(self.window_start + self.lines.len()),
       None => 0,
     }
   }
 
-  /// Line text by absolute index, if it is inside the loaded window.
+  /// Line text by index **in the current list** (a kept-row index while a
+  /// filter is active, otherwise the 0-based file row), if loaded.
   pub fn line_at(&self, ix: usize) -> Option<&str> {
     let local = ix.checked_sub(self.window_start)?;
     self.lines.get(local).map(|s| s.as_str())
+  }
+
+  /// The original 0-based file row for a list index. This is the only place
+  /// that knows how a filter renumbers the view.
+  pub fn absolute_row(&self, list_ix: usize) -> Option<usize> {
+    match &self.filter {
+      Some(filter) => filter.lines.get(list_ix).map(|line| *line as usize),
+      None => Some(list_ix),
+    }
+  }
+
+  /// The 1-based number painted in the gutter for a list index.
+  pub fn line_number_at(&self, list_ix: usize) -> Option<usize> {
+    self.absolute_row(list_ix).map(|row| row + 1)
+  }
+
+  /// The list index for an original file row, when the filter kept it.
+  pub fn view_index_of_absolute(&self, absolute: usize) -> Option<usize> {
+    match &self.filter {
+      Some(filter) => filter
+        .lines
+        .binary_search(&(absolute as u32))
+        .ok(),
+      None => Some(absolute),
+    }
   }
 
   /// Bring `line` (1-based) into view, loading its window if the list has
@@ -317,12 +500,31 @@ impl PeekApp {
     self.selected_row = None;
     let target = line.clamp(1, total.max(1));
     let row = target - 1;
-    self.scroll.scroll_to_item_strict(row, ScrollStrategy::Center);
+    // The list may be filtered (kept-row index) or a table (which hides the
+    // header line above it). Both are translations of the same file row.
+    let (list_row, filter_row) = match &self.filter {
+      Some(filter) => match filter.lines.binary_search(&(row as u32)) {
+        Ok(view) => (view, true),
+        Err(_) => {
+          self.status = format!("第 {target} 行已被筛选隐藏").into();
+          cx.notify();
+          return;
+        }
+      },
+      None => (row.saturating_sub(self.table_header_offset()), false),
+    };
+    self.scroll.scroll_to_item_strict(list_row, ScrollStrategy::Center);
 
     let covered = self.window_start..self.window_start + self.lines.len();
-    if !covered.contains(&row) {
+    if !covered.contains(&list_row) {
       let keep_matches = self.matches.clone();
-      self.load_window(row.saturating_sub(MAX_LINES_PER_REQUEST / 4), window, cx);
+      let load_from = if filter_row { list_row } else { row };
+      let start = load_from.saturating_sub(MAX_LINES_PER_REQUEST / 4);
+      if filter_row {
+        self.load_filtered_window(start, window, cx);
+      } else {
+        self.load_window(start, window, cx);
+      }
       self.matches = keep_matches;
     }
     self.status = format!("第 {target} 行").into();
@@ -366,7 +568,12 @@ impl PeekApp {
     window: &mut Window,
     cx: &mut Context<Self>,
   ) {
-    if self.busy || !self.has_document() || self.lines.is_empty() {
+    if self.busy || !self.has_document() {
+      return;
+    }
+    // A filter starts from an empty window (the kept offsets are loaded on the
+    // first paint), so "nothing loaded" is not a reason to bail then.
+    if self.lines.is_empty() && self.filter.is_none() {
       return;
     }
     // `UniformList` sizes itself by building one item — it calls this same
@@ -392,7 +599,11 @@ impl PeekApp {
     // Centre what was asked for: a jump feels like landing, not like scrolling
     // past an error.
     let target = range.start.saturating_sub(MAX_LINES_PER_REQUEST / 4);
-    self.load_window(target, window, cx);
+    if self.filter.is_some() {
+      self.load_filtered_window(target, window, cx);
+    } else {
+      self.load_window(target, window, cx);
+    }
   }
 
   /// Load a window of lines for the active tab starting at `start` (0-based).
@@ -427,6 +638,20 @@ impl PeekApp {
             Ok(lines) => {
               this.window_start = start;
               this.lines = lines;
+              // Encoding changes and replaces throw the tab's column model
+              // away; rebuild it once the new bytes are loaded instead of
+              // asking every caller to remember.
+              if this.table().is_none() {
+                if let Some(path) = this.active_path().map(|p| p.to_path_buf()) {
+                  let mode = this.view_mode;
+                  if is_csv_path(&path) {
+                    this.build_csv_from_window();
+                    if mode == ViewMode::Text {
+                      this.view_mode = ViewMode::Text;
+                    }
+                  }
+                }
+              }
             }
             Err(e) => this.status = format!("加载行失败: {e}").into(),
           }
@@ -437,8 +662,61 @@ impl PeekApp {
     .detach();
   }
 
-  pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-    if let Some(ix) = self.tabs.iter().position(|t| t.path == path) {
+  /// Load a window of kept rows by byte offset. This is the filtered twin of
+  /// `load_window`: the filter already knows each row's start, so no line index
+  /// (and none of its rounding) is involved.
+  pub fn load_filtered_window(
+    &mut self,
+    start: usize,
+    window: &mut Window,
+    cx: &mut Context<Self>,
+  ) {
+    let Some(path) = self.active_path().map(|p| p.to_path_buf()) else {
+      return;
+    };
+    let encoding = self.active_tab().map(|tab| tab.encoding.to_string());
+    let offsets: Vec<u64> = match &self.filter {
+      Some(filter) => {
+        let end = (start + MAX_LINES_PER_REQUEST).min(filter.offsets.len());
+        if start >= end {
+          return;
+        }
+        filter.offsets[start..end].to_vec()
+      }
+      None => return,
+    };
+    let mut sessions = std::mem::take(&mut self.sessions);
+    self.busy = true;
+    cx.notify();
+
+    cx.spawn_in(window, async move |this, cx| {
+      let read = cx
+        .background_spawn(async move {
+          let result =
+            text_ops::read_lines_at_offsets(&mut sessions, &path, encoding.as_deref(), &offsets);
+          (sessions, result)
+        })
+        .await;
+
+      this
+        .update_in(cx, |this, _, cx| {
+          this.sessions = read.0;
+          this.busy = false;
+          match read.1 {
+            Ok(lines) => {
+              this.window_start = start;
+              this.lines = lines;
+            }
+            Err(e) => this.status = format!("加载筛选窗口失败: {e}").into(),
+          }
+          cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+  }
+
+  pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {    if let Some(ix) = self.tabs.iter().position(|t| t.path == path) {
       self.activate(ix, window, cx);
       return;
     }
@@ -493,13 +771,24 @@ impl PeekApp {
       Ok(info) => {
         self.tabs.push(TabState::from_info(&info));
         self.active = Some(self.tabs.len() - 1);
+        self.reset_filter(window, cx);
         self.window_start = 0;
         self.lines = first_window.unwrap_or_default();
         self.matches.clear();
         self.total_matches = 0;
         self.selected_row = None;
+        self.bottom_open = false;
+        self.bottom_tab = BottomTab::Matches;
         self.status = SharedString::default();
+        if is_csv_path(&info.path) {
+          self.build_csv_from_window();
+        } else {
+          self.view_mode = ViewMode::Text;
+        }
         self.sync_title(window);
+        self.remember_recent(&info.path);
+        self.apply_pending_restore(&info.path, window, cx);
+        self.save_session_quiet(cx);
       }
       Err(e) => self.status = format!("打开文件失败: {e}").into(),
     }
@@ -543,6 +832,7 @@ impl PeekApp {
       return;
     }
     self.active = Some(ix);
+    self.reset_filter(window, cx);
     self.lines.clear();
     self.matches.clear();
     self.total_matches = 0;
@@ -557,6 +847,8 @@ impl PeekApp {
       read.and_then(Result::ok).unwrap_or_default()
     };
     self.lines = lines;
+    self.sync_view_mode_to_tab();
+    self.save_session_quiet(cx);
     cx.notify();
   }
 
@@ -565,13 +857,26 @@ impl PeekApp {
       return;
     }
     self.active = Some(ix);
+    self.reset_filter(window, cx);
     self.lines.clear();
     self.matches.clear();
     self.total_matches = 0;
     self.window_start = 0;
+    self.sync_view_mode_to_tab();
     self.sync_title(window);
     self.load_window(0, window, cx);
+    self.save_session_quiet(cx);
     cx.notify();
+  }
+
+  /// The tab decides the presentation: a tab with a column model may still be
+  /// in text mode because the reader toggled it, so an explicit toggle wins.
+  fn sync_view_mode_to_tab(&mut self) {
+    if self.table().is_some() {
+      self.view_mode = ViewMode::Table;
+    } else {
+      self.view_mode = ViewMode::Text;
+    }
   }
 
   pub fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -585,6 +890,7 @@ impl PeekApp {
       Some(active) if active == ix => {
         if self.tabs.is_empty() {
           self.active = None;
+          self.reset_filter(window, cx);
           self.lines.clear();
           self.matches.clear();
           self.total_matches = 0;
@@ -592,7 +898,9 @@ impl PeekApp {
           text_ops::cleanup_sessions(&mut self.sessions);
         } else {
           self.active = Some(active.min(self.tabs.len() - 1));
+          self.reset_filter(window, cx);
           self.lines.clear();
+          self.sync_view_mode_to_tab();
           self.load_window(0, window, cx);
         }
       }
@@ -600,6 +908,7 @@ impl PeekApp {
       _ => {}
     }
     self.sync_title(window);
+    self.save_session_quiet(cx);
     cx.notify();
   }
 
@@ -612,11 +921,752 @@ impl PeekApp {
     window.set_window_title(&title);
   }
 
+  /// The table half of the active tab, when it has one.
+  pub fn table(&self) -> Option<&CsvTable> {
+    self.active_tab()?.csv.as_ref()
+  }
+
+  pub fn table_mut(&mut self) -> Option<&mut CsvTable> {
+    let ix = self.active?;
+    self.tabs.get_mut(ix)?.csv.as_mut()
+  }
+
+  pub fn is_table_mode(&self) -> bool {
+    self.view_mode == ViewMode::Table && self.table().is_some()
+  }
+
+  /// Rows the table hides above the first data row. The header is fixed above
+  /// the list, so its physical line must not be painted again as a data row.
+  /// A filter scan already skips the header, so there is nothing to hide then.
+  pub fn table_header_offset(&self) -> usize {
+    if self.filter.is_some() {
+      return 0;
+    }
+    if self.is_table_mode()
+      && self
+        .table()
+        .map(|table| table.has_header)
+        .unwrap_or(false)
+    {
+      1
+    } else {
+      0
+    }
+  }
+
+  /// Whether the bottom strip has anything to show and was not dismissed.
+  pub fn has_bottom_panel(&self) -> bool {
+    if !self.bottom_open {
+      return false;
+    }
+    let marks = self
+      .active_tab()
+      .map(|tab| !tab.marks.is_empty())
+      .unwrap_or(false);
+    !self.matches.is_empty()
+      || self.stats_scanning
+      || self.table().and_then(|table| table.stats.as_ref()).is_some()
+      || marks
+  }
+
+  /// The tab that can actually be drawn: a selected tab whose content is gone
+  /// falls back to whatever still exists.
+  pub fn resolved_bottom_tab(&self) -> BottomTab {
+    let has_matches = !self.matches.is_empty();
+    let has_stats =
+      self.stats_scanning || self.table().and_then(|table| table.stats.as_ref()).is_some();
+    let has_marks = self
+      .active_tab()
+      .map(|tab| !tab.marks.is_empty())
+      .unwrap_or(false);
+    match self.bottom_tab {
+      BottomTab::Matches if has_matches => BottomTab::Matches,
+      BottomTab::Stats if has_stats => BottomTab::Stats,
+      BottomTab::Marks if has_marks => BottomTab::Marks,
+      _ if has_matches => BottomTab::Matches,
+      _ if has_stats => BottomTab::Stats,
+      _ => BottomTab::Marks,
+    }
+  }
+
+  /// Build the column model from the window that was just loaded. Called once
+  /// per open (and after a rebuild), never from a paint.
+  pub fn build_csv_from_window(&mut self) {
+    let Some(ix) = self.active else { return };
+    let sample: Vec<String> = self.lines.iter().take(500).cloned().collect();
+    let columns = csv::analyze(&sample);
+    match columns {
+      Some(columns) => {
+        let table = CsvTable {
+          delimiter: columns.delimiter,
+          has_header: columns.has_header,
+          names: columns.names.iter().map(|name| name.as_str().into()).collect(),
+          widths: columns.widths,
+          numeric: columns.numeric,
+          selection: None,
+          stats: None,
+          stats_col: None,
+        };
+        if let Some(tab) = self.tabs.get_mut(ix) {
+          tab.csv = Some(table);
+        }
+        self.view_mode = ViewMode::Table;
+      }
+      None => {
+        if let Some(tab) = self.tabs.get_mut(ix) {
+          tab.csv = None;
+        }
+        self.view_mode = ViewMode::Text;
+      }
+    }
+  }
+
+  /// Re-run the column model after an encoding change or a replace, keeping the
+  /// marks only when the line numbering is unchanged (a replace invalidates it).
+  pub fn rebuild_csv_after_reload(&mut self, keep_marks: bool) {
+    if let Some(ix) = self.active {
+      if let Some(tab) = self.tabs.get_mut(ix) {
+        if !keep_marks {
+          tab.marks.clear();
+        }
+      }
+    }
+    self.build_csv_from_window();
+  }
+
+  pub fn toggle_view_mode(&mut self, cx: &mut Context<Self>) {
+    if self.table().is_none() {
+      self.status = "这个文件没有可识别的列".into();
+      cx.notify();
+      return;
+    }
+    self.view_mode = match self.view_mode {
+      ViewMode::Table => ViewMode::Text,
+      ViewMode::Text => ViewMode::Table,
+    };
+    self.save_session_quiet(cx);
+    cx.notify();
+  }
+
+  /// Select one cell, or extend the rectangle from the existing anchor.
+  pub fn select_cell(&mut self, row: usize, col: usize, extend: bool, cx: &mut Context<Self>) {
+    let Some(table) = self.table_mut() else { return };
+    let focus = CellPos { row, col };
+    let anchor = if extend {
+      table
+        .selection
+        .map(|selection| selection.anchor)
+        .unwrap_or(focus)
+    } else {
+      focus
+    };
+    table.selection = Some(CellRange::new(anchor, focus));
+    self.selected_row = None;
+    cx.notify();
+  }
+
+  /// Clicking a row number selects the whole record, the table's version of
+  /// "this line is the unit".
+  pub fn select_row(&mut self, row: usize, cx: &mut Context<Self>) {
+    let Some(table) = self.table_mut() else { return };
+    let last = table.names.len().saturating_sub(1);
+    table.selection = Some(CellRange::new(
+      CellPos { row, col: 0 },
+      CellPos { row, col: last },
+    ));
+    self.selected_row = Some(row);
+    cx.notify();
+  }
+
+  /// The crossing rows and columns, clamped to what is loaded.
+  fn selected_block(&self) -> Option<(usize, usize, usize, usize, &CsvTable)> {
+    let table = self.table()?;
+    let selection = table.selection?;
+    let loaded_end = self.window_start + self.lines.len();
+    let top = selection.top().max(self.window_start);
+    let bottom = selection.bottom().min(loaded_end.saturating_sub(1));
+    if top > bottom {
+      return None;
+    }
+    Some((top, bottom, selection.left(), selection.right(), table))
+  }
+
+  /// `Ctrl+C` payload for the table: rows of tabs, no header, no trailing row.
+  pub fn selection_tsv(&self) -> Option<String> {
+    let (top, bottom, left, right, table) = self.selected_block()?;
+    let mut out = String::new();
+    for row in top..=bottom {
+      let Some(line) = self.line_at(row) else { continue };
+      let cells = csv::split_line(line, table.delimiter);
+      for col in left..=right {
+        if col > left {
+          out.push('\t');
+        }
+        if let Some(cell) = cells.get(col) {
+          out.push_str(cell.text.as_ref());
+        }
+      }
+      if row < bottom {
+        out.push('\n');
+      }
+    }
+    Some(out)
+  }
+
+  /// `已选 3 行 × 5 列 · 15 单元格`, shown in the status bar.
+  pub fn selection_summary(&self) -> Option<String> {
+    let (top, bottom, left, right, table) = self.selected_block()?;
+    let rows = bottom - top + 1;
+    let cols = right - left + 1;
+    let cells = rows * cols;
+    // Counting characters walks the selected rows, and the status bar repaints
+    // on every frame. A short selection is exact; a window-sized one reports
+    // the shape without paying for a 1000-line parse per frame.
+    let mut chars = 0usize;
+    if rows <= 200 {
+      for row in top..=bottom {
+        let Some(line) = self.line_at(row) else { continue };
+        let parsed = csv::split_line(line, table.delimiter);
+        for col in left..=right {
+          if let Some(cell) = parsed.get(col) {
+            chars += cell.text.chars().count();
+          }
+        }
+      }
+    }
+    let chars_text = if rows <= 200 {
+      format!(" · {chars} 字符")
+    } else {
+      String::new()
+    };
+    Some(format!(
+      "已选 {rows} 行 × {cols} 列 · {cells} 单元格{chars_text}"
+    ))
+  }
+
+  /// The row a bookmark shortcut applies to: the table's focus cell, the picked
+  /// line, or the first visible row — translated back to a file row.
+  pub fn bookmark_target(&self) -> usize {
+    let list_row = if let Some(table) = self.table() {
+      if let Some(selection) = table.selection {
+        selection.focus.row
+      } else {
+        self.selected_row.unwrap_or(self.window_start)
+      }
+    } else {
+      self.selected_row.unwrap_or(self.window_start)
+    };
+    self
+      .absolute_row(list_row)
+      .unwrap_or(list_row)
+      .max(self.table_header_offset())
+  }
+
+  pub fn toggle_bookmark(&mut self, cx: &mut Context<Self>) {
+    let row = self.bookmark_target();
+    let line = row + 1;
+    let Some(tab) = self.active else { return };
+    let Some(active) = self.tabs.get_mut(tab) else { return };
+    match active.marks.binary_search(&line) {
+      Ok(index) => {
+        active.marks.remove(index);
+        self.status = format!("已取消标记第 {line} 行").into();
+      }
+      Err(index) => {
+        active.marks.insert(index, line);
+        self.status = format!("已标记第 {line} 行").into();
+      }
+    }
+    self.bottom_tab = BottomTab::Marks;
+    self.save_session_quiet(cx);
+    cx.notify();
+  }
+
+  pub fn step_bookmark(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+    let Some(tab) = self.active_tab() else { return };
+    if tab.marks.is_empty() {
+      self.status = "还没有书签".into();
+      cx.notify();
+      return;
+    }
+    let marks = tab.marks.clone();
+    let current = self.bookmark_target() + 1;
+    let target = if forward {
+      marks
+        .iter()
+        .copied()
+        .find(|mark| *mark > current)
+        .or_else(|| marks.first().copied())
+    } else {
+      marks
+        .iter()
+        .rev()
+        .copied()
+        .find(|mark| *mark < current)
+        .or_else(|| marks.last().copied())
+    };
+    if let Some(target) = target {
+      self.reveal_line(target, window, cx);
+    }
+  }
+
+  /// Pick a column from the header and open its statistics.
+  pub fn select_column(&mut self, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+    let Some(table) = self.table_mut() else { return };
+    if col >= table.names.len() {
+      return;
+    }
+    table.stats_col = Some(col);
+    self.bottom_tab = BottomTab::Stats;
+    self.bottom_open = true;
+    self.start_column_stats(col, window, cx);
+    cx.notify();
+  }
+
+  /// Start the whole-file column scan. One at a time: the session store is
+  /// moved into the scan, the same pattern the finder uses.
+  pub fn start_column_stats(&mut self, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+    if self.stats_scanning {
+      return;
+    }
+    let Some(tab) = self.active_tab() else { return };
+    let Some(table) = tab.csv.as_ref() else { return };
+    let path = tab.path.clone();
+    let encoding = tab.encoding.to_string();
+    let delimiter = table.delimiter;
+    let has_header = table.has_header;
+    let numeric_hint = table.numeric.get(col).copied().unwrap_or(false);
+
+    let mut sessions = std::mem::take(&mut self.sessions);
+    self.stats_scanning = true;
+    self.busy = true;
+    self.status = "统计中".into();
+    cx.notify();
+    let scan_path = path.clone();
+
+    cx.spawn_in(window, async move |this, cx| {
+      let scanned = cx
+        .background_spawn(async move {
+          let cancel = std::sync::atomic::AtomicBool::new(false);
+          let result = text_ops::column_stats(
+            &mut sessions,
+            &scan_path,
+            Some(&encoding),
+            col,
+            delimiter,
+            has_header,
+            numeric_hint,
+            &cancel,
+          );
+          (sessions, result)
+        })
+        .await;
+
+      this
+        .update_in(cx, |this, _, cx| {
+          this.sessions = scanned.0;
+          this.stats_scanning = false;
+          this.busy = false;
+          match scanned.1 {
+            Ok(stats) => {
+              this.apply_column_stats(&path, col, stats);
+              this.status = SharedString::default();
+            }
+            Err(e) => this.status = format!("统计失败: {e}").into(),
+          }
+          cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+  }
+
+  /// Blocking twin of the scan, for tests that should not own a dispatcher.
+  #[doc(hidden)]
+  pub fn column_stats_blocking(&mut self, col: usize, cx: &mut Context<Self>) -> anyhow::Result<()> {
+    let Some(tab) = self.active_tab() else {
+      return Ok(());
+    };
+    let path = tab.path.clone();
+    let encoding = tab.encoding.to_string();
+    let table = tab.csv.as_ref().ok_or_else(|| anyhow::anyhow!("no table"))?;
+    let delimiter = table.delimiter;
+    let has_header = table.has_header;
+    let numeric_hint = table.numeric.get(col).copied().unwrap_or(false);
+    let mut sessions = std::mem::take(&mut self.sessions);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let result = text_ops::column_stats(
+      &mut sessions,
+      &path,
+      Some(&encoding),
+      col,
+      delimiter,
+      has_header,
+      numeric_hint,
+      &cancel,
+    );
+    self.sessions = sessions;
+    if let Ok(stats) = &result {
+      self.apply_column_stats(&path, col, stats.clone());
+      self.bottom_open = true;
+      self.bottom_tab = BottomTab::Stats;
+    }
+    cx.notify();
+    result.map(|_| ())
+  }
+
+  fn apply_column_stats(&mut self, path: &Path, col: usize, stats: ColumnStats) {
+    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == path) {
+      if let Some(table) = tab.csv.as_mut() {
+        table.stats = Some(stats);
+        table.stats_col = Some(col);
+      }
+    }
+  }
+
+  /// Cycle the delimiter; a manual choice wins over detection until the tab is
+  /// reopened.
+  pub fn cycle_delimiter(&mut self, cx: &mut Context<Self>) {
+    const ORDER: [char; 4] = [',', '\t', ';', '|'];
+    let Some(table) = self.table_mut() else { return };
+    let next = ORDER
+      .iter()
+      .position(|delimiter| *delimiter == table.delimiter)
+      .map(|ix| ORDER[(ix + 1) % ORDER.len()])
+      .unwrap_or(',');
+    table.delimiter = next;
+    table.selection = None;
+    table.stats = None;
+    table.stats_col = None;
+    let sample: Vec<String> = self.lines.iter().take(500).cloned().collect();
+    if let Some(columns) = csv::analyze_with(&sample, Some(next)) {
+      let Some(table) = self.table_mut() else { return };
+      table.names = columns.names.iter().map(|name| name.as_str().into()).collect();
+      table.widths = columns.widths;
+      table.numeric = columns.numeric;
+      table.has_header = columns.has_header;
+      self.status = format!("分隔符：{}", delimiter_label(next)).into();
+    }
+    cx.notify();
+  }
+
+  /// Run the filter in the strip. Empty input restores the full file; a scan
+  /// already in flight records the newest query and reruns it on completion.
+  pub fn start_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    let query = self.filter_query.read(cx).value().trim().to_string();
+    if query.is_empty() {
+      self.clear_filter(window, cx);
+      return;
+    }
+    if self.stats_scanning {
+      return;
+    }
+    if self.filter_scanning {
+      self.filter_pending = Some(query);
+      return;
+    }
+    let Some(tab) = self.active_tab() else { return };
+    let Some(table) = tab.csv.as_ref() else {
+      self.status = "只有 CSV 表格支持列筛选".into();
+      cx.notify();
+      return;
+    };
+    let names: Vec<String> = table.names.iter().map(|name| name.to_string()).collect();
+    let conditions = match csv::parse_filter(&query, &names) {
+      Ok(conditions) => conditions,
+      Err(message) => {
+        self.status = message.into();
+        cx.notify();
+        return;
+      }
+    };
+    let path = tab.path.clone();
+    let encoding = tab.encoding.to_string();
+    let delimiter = table.delimiter;
+    let has_header = table.has_header;
+
+    let mut sessions = std::mem::take(&mut self.sessions);
+    self.filter_scanning = true;
+    self.busy = true;
+    self.status = "筛选中".into();
+    cx.notify();
+    let scanned = query;
+
+    cx.spawn_in(window, async move |this, cx| {
+      let done = cx
+        .background_spawn(async move {
+          let cancel = std::sync::atomic::AtomicBool::new(false);
+          let result = text_ops::filter_file(
+            &mut sessions,
+            &path,
+            Some(&encoding),
+            &conditions,
+            has_header,
+            delimiter,
+            &cancel,
+          );
+          (sessions, result)
+        })
+        .await;
+
+      this
+        .update_in(cx, |this, window, cx| {
+          this.sessions = done.0;
+          this.filter_scanning = false;
+          this.busy = false;
+          match done.1 {
+            Ok(rows) => {
+              let total = rows.total;
+              let kept = rows.lines.len();
+              this.apply_filter(scanned.clone(), rows);
+              this.status = format!("筛选：显示 {kept} / {total} 行").into();
+            }
+            Err(e) => this.status = format!("筛选失败: {e}").into(),
+          }
+          if this.filter_pending.take().is_some() {
+            this.start_filter(window, cx);
+          }
+          cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+  }
+
+  /// `start_filter` without the executor, for tests.
+  #[doc(hidden)]
+  pub fn filter_blocking(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
+    let query = self.filter_query.read(cx).value().trim().to_string();
+    let Some(tab) = self.active_tab() else {
+      return Ok(());
+    };
+    let table = tab
+      .csv
+      .as_ref()
+      .ok_or_else(|| anyhow::anyhow!("only tables can be filtered"))?;
+    let names: Vec<String> = table.names.iter().map(|name| name.to_string()).collect();
+    let conditions = csv::parse_filter(&query, &names).map_err(anyhow::Error::msg)?;
+    let path = tab.path.clone();
+    let encoding = tab.encoding.to_string();
+    let delimiter = table.delimiter;
+    let has_header = table.has_header;
+
+    let mut sessions = std::mem::take(&mut self.sessions);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let result = text_ops::filter_file(
+      &mut sessions,
+      &path,
+      Some(&encoding),
+      &conditions,
+      has_header,
+      delimiter,
+      &cancel,
+    );
+    self.sessions = sessions;
+    let rows = result?;
+    let total = rows.total;
+    let kept = rows.lines.len();
+    self.apply_filter(query, rows);
+    self.status = format!("筛选：显示 {kept} / {total} 行").into();
+    cx.notify();
+    Ok(())
+  }
+
+  fn apply_filter(&mut self, query: String, rows: text_ops::FilterRows) {
+    self.filter = Some(FilterView {
+      query,
+      lines: rows.lines,
+      offsets: rows.offsets,
+      total: rows.total,
+    });
+    self.window_start = 0;
+    self.lines.clear();
+    self.selected_row = None;
+    self.matches.clear();
+    self.total_matches = 0;
+    if let Some(table) = self.table_mut() {
+      table.selection = None;
+    }
+    // The statistics in the panel describe the whole file, so they would lie
+    // next to a narrowed grid; close the panel and let the header reopen it.
+    self.bottom_open = false;
+    self
+      .scroll
+      .scroll_to_item_strict(0, ScrollStrategy::Top);
+  }
+
+  /// Drop the filter, returning the view to the file row it was standing on.
+  pub fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    let Some(filter) = &self.filter else { return };
+    let restore = filter
+      .lines
+      .get(self.window_start)
+      .map(|line| *line as usize)
+      .unwrap_or(0);
+    self.filter = None;
+    self.filter_pending = None;
+    self.window_start = 0;
+    self.lines.clear();
+    self.selected_row = None;
+    if let Some(table) = self.table_mut() {
+      table.selection = None;
+    }
+    let start = restore.saturating_sub(MAX_LINES_PER_REQUEST / 4);
+    self.load_window(start, window, cx);
+    self
+      .scroll
+      .scroll_to_item_strict(restore, ScrollStrategy::Top);
+    self.status = "已退出筛选".into();
+    cx.notify();
+  }
+
+  /// Clear filter state when the tab changes; the strip's text is emptied too,
+  /// so a new file never inherits the previous query.
+  pub fn reset_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    self.filter = None;
+    self.filter_scanning = false;
+    self.filter_pending = None;
+    self.filter_query.update(cx, |state, cx| {
+      state.set_value("", window, cx);
+    });
+  }
+
+  /// Remember a file for the empty state's recent list.
+  pub fn remember_recent(&mut self, path: &Path) {
+    self.recent.retain(|candidate| candidate != path);
+    self.recent.insert(0, path.to_path_buf());
+    self.recent.truncate(8);
+  }
+
+  /// The workspace as it should be written to disk.
+  pub fn session_snapshot(&self) -> WorkspaceSnapshot {
+    let tabs = self
+      .tabs
+      .iter()
+      .enumerate()
+      .map(|(ix, tab)| {
+        let active = self.active == Some(ix);
+        let line = if active {
+          self.line_number_at(self.window_start).unwrap_or(1)
+        } else {
+          1
+        };
+        TabSnapshot {
+          path: tab.path.clone(),
+          encoding: tab.encoding.to_string(),
+          line,
+          marks: tab.marks.clone(),
+          table: tab.csv.is_some() && (!active || self.view_mode == ViewMode::Table),
+        }
+      })
+      .collect();
+    WorkspaceSnapshot {
+      tabs,
+      active: self.active.unwrap_or(0),
+      recent: self.recent.clone(),
+    }
+  }
+
+  /// Write the workspace synchronously. Used on hide and quit, where the
+  /// process may not get another frame.
+  pub fn save_session_now(&self) {
+    if cfg!(test) {
+      return;
+    }
+    crate::session_state::save(&self.session_snapshot());
+  }
+
+  /// Write in the background after a state change; the file is tiny, but the
+  /// UI thread still does not touch the disk.
+  pub fn save_session_quiet(&mut self, _cx: &mut Context<Self>) {
+    if cfg!(test) {
+      return;
+    }
+    let snapshot = self.session_snapshot();
+    std::thread::spawn(move || crate::session_state::save(&snapshot));
+  }
+
+  /// Read the last workspace and reopen its active tab. Called once, after the
+  /// first frame, only when no file was passed on the command line.
+  pub fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    if cfg!(test) {
+      return;
+    }
+    cx.spawn_in(window, async move |this, cx| {
+      let loaded = cx
+        .background_spawn(async move { crate::session_state::load() })
+        .await;
+      this
+        .update_in(cx, |this, window, cx| {
+          let Some(snapshot) = loaded else { return };
+          this.recent = snapshot.recent.clone();
+          if let Some(tab) = snapshot.tabs.get(snapshot.active).cloned() {
+            this.pending_restore = Some(tab.clone());
+            this.open_path(tab.path, window, cx);
+          }
+          cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+  }
+
+  /// Put marks, line and view mode back after a restored file finishes opening.
+  fn apply_pending_restore(
+    &mut self,
+    path: &Path,
+    window: &mut Window,
+    cx: &mut Context<Self>,
+  ) {
+    let Some(restore) = self
+      .pending_restore
+      .clone()
+      .filter(|restore| restore.path == path)
+    else {
+      return;
+    };
+    self.pending_restore = None;
+    if let Some(ix) = self.active {
+      if let Some(tab) = self.tabs.get_mut(ix) {
+        tab.marks = restore.marks;
+      }
+    }
+    if !restore.table {
+      self.view_mode = ViewMode::Text;
+    }
+    if restore.line > 1 {
+      self.reveal_line(restore.line, window, cx);
+    }
+  }
+
   /// The status bar's right hand side, rebuilt from the active tab.
-  pub fn meta_text(&self) -> SharedString {
-    match self.active_tab() {
+  pub fn meta_text(&self) -> SharedString {    match self.active_tab() {
       Some(tab) => format!("{} · {} · {} 行", tab.encoding, tab.size_text, tab.line_count).into(),
       None => SharedString::default(),
     }
   }
+}
+
+/// User-facing name of a delimiter for the toolbar.
+pub fn delimiter_label(delimiter: char) -> &'static str {
+  match delimiter {
+    ',' => "逗号",
+    '\t' => "制表符",
+    ';' => "分号",
+    '|' => "竖线",
+    _ => "分隔符",
+  }
+}
+
+/// Only these extensions open in the table. A `.log` stays plain text even when
+/// some lines happen to contain commas.
+pub fn is_csv_path(path: &Path) -> bool {
+  path
+    .extension()
+    .and_then(|extension| extension.to_str())
+    .map(|extension| {
+      let extension = extension.to_ascii_lowercase();
+      extension == "csv" || extension == "tsv"
+    })
+    .unwrap_or(false)
 }

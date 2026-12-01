@@ -1,0 +1,568 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Peek CSV 原型</title>
+<style>
+  /* Tokens mirror crates/peek-app/src/theme.rs. Surfaces stay neutral, amber is
+     the only accent, and the table carries the contrast. */
+  :root {
+    --base:#fdfcfa; --sunken:#f7f5f1; --hover:#efece6; --active:#e3ded6;
+    --text:#141311; --muted:#6e675c; --faint:#9a9388;
+    --hairline:rgba(20,19,17,.08); --border:#d2ccc1; --col-line:rgba(20,19,17,.06);
+    --accent:#b45d00; --accent-fg:#fdfcfa;
+    --danger:#a83d2e; --success:#4a773c;
+    --sel:rgba(180,93,0,.16); --sel-line:#b45d00;
+    --line-wash:rgba(180,93,0,.10);
+    --track:rgba(20,19,17,.06); --bar:rgba(180,93,0,.55);
+    --backdrop:#e8e4dc; --shadow:0 22px 56px rgba(20,19,17,.18);
+    --mono:"Cascadia Mono",Consolas,"JetBrains Mono",monospace;
+    --ui:"Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;
+  }
+  body[data-theme="dark"] {
+    --base:#141311; --sunken:#1b1916; --hover:#22201c; --active:#2a2722;
+    --text:#ece8e1; --muted:#9a9388; --faint:#6b655c;
+    --hairline:rgba(236,232,225,.10); --border:#2a2722; --col-line:rgba(236,232,225,.07);
+    --accent:#e89b3c; --accent-fg:#141311;
+    --danger:#c95a4a; --success:#6e9e5c;
+    --sel:rgba(232,155,60,.18); --sel-line:#e89b3c;
+    --line-wash:rgba(232,155,60,.10);
+    --track:rgba(236,232,225,.07); --bar:rgba(232,155,60,.55);
+    --backdrop:#26231f; --shadow:0 22px 56px rgba(0,0,0,.45);
+  }
+
+  * { box-sizing:border-box; }
+  html, body { margin:0; }
+  body { background:var(--backdrop); font-family:var(--ui); color:var(--text);
+         -webkit-font-smoothing:antialiased; }
+  svg { flex:none; }
+
+  .proto-controls { display:flex; align-items:center; gap:4px; padding:20px 28px 0;
+                    font-size:12px; color:var(--muted); }
+  .proto-controls .pc-label { margin-right:8px; }
+  .proto-controls button { appearance:none; border:0; background:transparent; color:var(--muted);
+                    font:inherit; padding:4px 8px; border-radius:4px; cursor:pointer; }
+  .proto-controls button:hover { background:var(--hover); color:var(--text); }
+  .proto-controls button[aria-pressed="true"] { color:var(--text); box-shadow:inset 0 -1px 0 var(--accent); }
+  .proto-controls .sep { width:1px; height:14px; background:var(--border); margin:0 8px; }
+  body[data-bare="1"] .proto-controls { display:none; }
+
+  .stage { padding:20px 28px 28px; display:flex; justify-content:center; }
+  .app { width:1280px; height:800px; background:var(--base); border-radius:8px;
+         box-shadow:var(--shadow); display:flex; flex-direction:column; overflow:hidden;
+         border:1px solid var(--hairline); }
+
+  .titlebar { height:32px; flex:none; background:var(--sunken); display:flex; align-items:center;
+              border-bottom:1px solid var(--hairline); }
+  .titlebar .t-title { flex:1; padding-left:12px; font-size:12px; color:var(--muted);
+              white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .winbtn { width:44px; height:32px; display:flex; align-items:center; justify-content:center;
+            color:var(--muted); }
+  .winbtn:hover { background:var(--hover); color:var(--text); }
+  .winbtn.close:hover { background:var(--danger); color:var(--base); }
+
+  .toolbar { height:32px; flex:none; display:flex; align-items:center; gap:2px; padding:0 8px;
+             background:var(--sunken); border-bottom:1px solid var(--hairline); }
+  .tb { appearance:none; border:0; background:transparent; color:var(--text); font:12px/1 var(--ui);
+        height:24px; padding:0 8px; border-radius:4px; display:inline-flex; align-items:center; gap:6px;
+        cursor:pointer; }
+  .tb:hover { background:var(--hover); }
+  .tb.on { background:var(--active); }
+  .tb.icon { width:24px; padding:0; justify-content:center; color:var(--muted); }
+  .tb.hint { color:var(--muted); }
+  .spacer { flex:1; }
+
+  .tabs { height:32px; flex:none; display:flex; align-items:stretch; background:var(--sunken);
+          border-bottom:1px solid var(--hairline); padding-left:8px; }
+  .tab { display:flex; align-items:center; gap:8px; padding:0 8px 0 12px; font-size:12px;
+         color:var(--muted); background:transparent; position:relative; }
+  .tab.active { background:var(--base); color:var(--text); }
+  .tab.active::after { content:""; position:absolute; left:0; right:0; bottom:-1px; height:2px;
+         background:var(--accent); }
+  .tab .x { width:18px; height:18px; border-radius:3px; display:flex; align-items:center;
+            justify-content:center; color:var(--faint); }
+  .tab .x:hover { background:var(--active); color:var(--text); }
+
+  .strip { flex:none; background:var(--sunken); border-bottom:1px solid var(--hairline);
+           padding:6px 12px; display:none; align-items:center; gap:8px; }
+  body[data-state="filter"] .strip { display:flex; }
+  .strip .lead { width:24px; height:26px; display:flex; align-items:center; justify-content:center;
+                 color:var(--muted); }
+  .field { height:26px; flex:1; min-width:0; background:var(--base); border:1px solid var(--accent);
+           border-radius:4px; display:flex; align-items:center; gap:8px; padding:0 8px;
+           font:12px/1 var(--mono); }
+  .field .caret { width:1px; height:14px; background:var(--accent); }
+  .field .count { margin-left:auto; color:var(--muted); font-size:11px; white-space:nowrap; }
+  .strip .hint { color:var(--muted); font-size:11px; white-space:nowrap; }
+
+  /* Table */
+  .table { flex:1; min-height:0; display:flex; flex-direction:column; position:relative; }
+  .thead { height:28px; flex:none; display:flex; background:var(--sunken); overflow:hidden;
+           border-bottom:1px solid var(--hairline); position:relative; z-index:3; }
+  .hgutter { width:80px; flex:none; border-right:1px solid var(--hairline); }
+  .hcell { flex:none; padding:0 10px; display:flex; align-items:center; font-size:12px;
+           color:var(--muted); border-right:1px solid var(--col-line); overflow:hidden;
+           white-space:nowrap; position:relative; }
+  .hcell.num { justify-content:flex-end; }
+  .hcell.click { cursor:pointer; }
+  .hcell.click:hover { background:var(--hover); color:var(--text); }
+  .hcell.on { background:var(--active); color:var(--text); }
+  .hcell.on::after { content:""; position:absolute; left:0; right:0; bottom:0; height:2px;
+                     background:var(--accent); }
+  .hcell span { overflow:hidden; text-overflow:ellipsis; }
+
+  .tbody { flex:1; min-height:0; overflow:hidden; position:relative; }
+  .row { height:24px; display:flex; }
+  .gut { width:80px; flex:none; display:flex; align-items:center; background:var(--sunken);
+         border-right:1px solid var(--hairline); position:relative; z-index:2; }
+  .mark { width:16px; margin-left:8px; display:flex; align-items:center; justify-content:center; }
+  .mark i { width:2px; height:12px; border-radius:1px; background:var(--accent); }
+  .ln { flex:1; text-align:right; padding-right:12px; font:11.5px/24px var(--mono);
+        color:var(--muted); font-variant-numeric:tabular-nums; }
+  .cell { flex:none; padding:0 10px; display:flex; align-items:center; font-size:12px;
+          border-right:1px solid var(--col-line); overflow:hidden; white-space:nowrap;
+          color:var(--text); }
+  .cell .v { overflow:hidden; text-overflow:ellipsis; }
+  .cell.mono { font-family:var(--mono); font-size:12px; }
+  .cell.num { justify-content:flex-end; font-variant-numeric:tabular-nums; }
+  .cell.dim { color:var(--muted); }
+
+  .selrect { position:absolute; z-index:2; pointer-events:none;
+             background:var(--sel); border:1px solid var(--sel-line); }
+
+  .hbar { height:10px; flex:none; background:var(--sunken); position:relative;
+          border-top:1px solid var(--hairline); }
+  .hbar .thumb { position:absolute; top:3px; bottom:3px; left:2px; width:81%; border-radius:3px;
+                 background:var(--border); }
+
+  /* Bottom panel */
+  .panel { height:172px; flex:none; border-top:1px solid var(--hairline); background:var(--base);
+           display:none; flex-direction:column; overflow:hidden; }
+  body:not([data-panel="0"]) .panel { display:flex; }
+  .panel-head { height:28px; flex:none; display:flex; align-items:stretch; padding:0 4px 0 8px;
+                border-bottom:1px solid var(--hairline); }
+  .ptab { appearance:none; border:0; background:transparent; color:var(--muted); font:12px/1 var(--ui);
+          padding:0 8px; display:flex; align-items:center; gap:6px; position:relative; cursor:pointer; }
+  .ptab .n { font:11px/1 var(--mono); color:var(--faint); font-variant-numeric:tabular-nums; }
+  .ptab.on { color:var(--text); }
+  .ptab.on::after { content:""; position:absolute; left:8px; right:8px; bottom:0; height:2px;
+                    background:var(--accent); }
+  .ptab:hover { color:var(--text); }
+  .panel-head .grow { flex:1; }
+
+  .stats { padding:0 12px; }
+  .stats-sum { height:24px; display:flex; align-items:center; gap:8px; color:var(--muted);
+               font-size:11px; white-space:nowrap; }
+  .stats-sum b { color:var(--text); font-weight:500; font-size:12px; }
+  .stats-sum .sep { color:var(--faint); }
+  .stats-sum .grow { flex:1; }
+  .stats-sum .scope { color:var(--faint); }
+  .value-row { height:24px; display:flex; align-items:center; gap:12px; font-size:12px; }
+  .value-row .vname { width:120px; flex:none; overflow:hidden; text-overflow:ellipsis;
+                      white-space:nowrap; }
+  .value-row .track { flex:1; max-width:560px; height:4px; border-radius:2px; background:var(--track); }
+  .value-row .track i { display:block; height:4px; border-radius:2px; background:var(--bar); }
+  .value-row .vcount { width:88px; flex:none; text-align:right; font-family:var(--mono);
+                       font-size:11.5px; font-variant-numeric:tabular-nums; }
+  .value-row .vshare { width:44px; flex:none; text-align:right; color:var(--muted);
+                       font-family:var(--mono); font-size:11.5px; font-variant-numeric:tabular-nums; }
+
+  .hist { height:120px; padding:0 12px 6px; display:flex; flex-direction:column; }
+  .bars { flex:1; display:flex; align-items:flex-end; gap:2px; border-bottom:1px solid var(--hairline);
+          padding-top:6px; }
+  .bars .col { flex:1; display:flex; align-items:flex-end; justify-content:center; height:100%; }
+  .bars .col i { width:64%; background:var(--bar); border-radius:1px 1px 0 0; }
+  .haxis { height:18px; display:flex; justify-content:space-between; align-items:center;
+           font:10.5px/1 var(--mono); color:var(--faint); padding-top:4px; }
+
+  .mark-row { height:24px; display:flex; align-items:center; gap:12px; padding:0 12px;
+              font-size:12px; white-space:nowrap; }
+  .mark-row .bm { width:12px; flex:none; display:flex; justify-content:center; }
+  .mark-row .bm i { width:2px; height:12px; border-radius:1px; background:var(--accent); }
+  .mark-row .n { width:72px; flex:none; text-align:right; font:11.5px/24px var(--mono);
+                 color:var(--muted); font-variant-numeric:tabular-nums; }
+  .mark-row .src { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; color:var(--muted); }
+
+  /* Status bar */
+  .status { height:28px; flex:none; display:flex; align-items:center; gap:16px; padding:0 12px;
+            background:var(--sunken); border-top:1px solid var(--hairline); color:var(--muted);
+            font:11px/1 var(--ui); white-space:nowrap; }
+  .status .mono { font-family:var(--mono); font-size:11px; font-variant-numeric:tabular-nums; }
+  .status .grow { flex:1; }
+</style>
+</head>
+<body data-state="table" data-theme="light" data-panel="1">
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <g id="i-filter"><path d="M4 5h16l-6 7v6l-4 2v-8z"/></g>
+  <g id="i-moon"><path d="M12 3a6.5 6.5 0 0 0 9 9 9 9 0 1 1-9-9z"/></g>
+  <g id="i-sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></g>
+  <g id="i-x"><path d="M6 6l12 12M18 6 6 18"/></g>
+  <g id="i-bookmark"><path d="m17 20-5-3-5 3V5h10z"/></g>
+  <g id="i-min"><path d="M5 12h14"/></g>
+  <g id="i-max"><rect x="5" y="5" width="14" height="14"/></g>
+</defs></svg>
+
+<div class="proto-controls">
+  <span class="pc-label">界面状态</span>
+  <button data-state-btn="table" aria-pressed="true">表格</button>
+  <button data-state-btn="numeric" aria-pressed="false">数值列</button>
+  <button data-state-btn="filter" aria-pressed="false">筛选</button>
+  <span class="sep"></span>
+  <button data-theme-btn aria-pressed="false">深色</button>
+</div>
+
+<div class="stage">
+  <div class="app">
+
+    <div class="titlebar">
+      <div class="t-title">D:\export\orders-2026-10.csv — Peek</div>
+      <div class="winbtn"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><use href="#i-min"/></svg></div>
+      <div class="winbtn"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2"><use href="#i-max"/></svg></div>
+      <div class="winbtn close"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><use href="#i-x"/></svg></div>
+    </div>
+
+    <div class="toolbar">
+      <button class="tb">打开</button>
+      <button class="tb">查找</button>
+      <button class="tb">替换</button>
+      <button class="tb">跳转</button>
+      <button class="tb">筛选</button>
+      <div class="spacer"></div>
+      <button class="tb on" title="表格 / 文本（Ctrl+Shift+T）">表格</button>
+      <button class="tb hint" title="分隔符">逗号</button>
+      <button class="tb hint" title="用其它编码重新打开">UTF-8</button>
+      <button class="tb icon" id="theme-toggle" title="切换主题（Ctrl+T）">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-moon"/></svg>
+      </button>
+    </div>
+
+    <div class="tabs">
+      <div class="tab active">orders-2026-10.csv<span class="x"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><use href="#i-x"/></svg></span></div>
+    </div>
+
+    <div class="strip">
+      <span class="lead"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-filter"/></svg></span>
+      <div class="field"><span id="filter-text">城市:上海</span><span class="caret"></span><span class="count" id="filter-count">显示 214,806 / 2,846,103 行</span></div>
+      <button class="tb icon" title="清空筛选"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><use href="#i-x"/></svg></button>
+    </div>
+
+    <div class="table">
+      <div class="thead" id="thead"></div>
+      <div class="tbody" id="tbody"></div>
+      <div class="selrect" id="selrect" hidden></div>
+      <div class="hbar"><div class="thumb" id="hthumb"></div></div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <button class="ptab" data-ptab="stats">统计</button>
+        <button class="ptab" data-ptab="marks">书签 <span class="n">6</span></button>
+        <div class="grow"></div>
+        <button class="tb icon" id="panel-close" title="关闭（Esc）"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><use href="#i-x"/></svg></button>
+      </div>
+      <div id="panel-body"></div>
+    </div>
+
+    <div class="status">
+      <span id="stat-left"></span>
+      <span class="grow"></span>
+      <span class="mono" id="stat-range"></span>
+      <span class="mono">UTF-8</span>
+      <span class="mono">4.72 GB</span>
+      <span class="mono" id="stat-lines">2,846,104 行</span>
+    </div>
+
+  </div>
+</div>
+
+<script>
+  const COLS = [
+    { key:"id",       name:"order_id",   w:96,  mono:true },
+    { key:"ts",       name:"created_at", w:164, mono:true },
+    { key:"cust",     name:"customer",   w:112 },
+    { key:"status",   name:"status",     w:86 },
+    { key:"amount",   name:"amount",     w:96,  mono:true, num:true },
+    { key:"currency", name:"currency",   w:72,  mono:true },
+    { key:"city",     name:"city",       w:76 },
+    { key:"address",  name:"address",    w:220 },
+    { key:"channel",  name:"channel",    w:88 },
+    { key:"coupon",   name:"coupon",     w:96,  mono:true },
+    { key:"ip",       name:"ip",         w:118, mono:true },
+    { key:"note",     name:"note",       w:260 }
+  ];
+
+  const NAMES = ["王敏","李思远","张倩","陈立","刘洋","赵一鸣","周蕊","吴桐","孙浩","郑晓",
+                 "何静","徐帆","马骁","朱琳","胡杨","高远","林可","罗晨","梁越","宋雨"];
+  const CITIES = ["上海","杭州","北京","深圳","成都","广州","南京","苏州"];
+  const CHANNELS = ["App","H5","小程序","POS","客服代下单"];
+  const STATUSES = [["已支付",45],["待支付",21],["已取消",17],["退款中",10],["超时关闭",7]];
+  const NOTES = ["改期至周五，已确认","发票已开，电子版","客户要求拆单","优惠券与活动价叠加",
+                 "地址已更正","保留原支付方式"];
+  const AREAS = ["浦东新区世纪大道 88 号 1203 室","西湖区文三路 259 号 5 层","朝阳区望京街 10 号 B 座",
+                 "南山区科技南十二路 18 号","高新区天府大道 666 号","天河区体育西路 103 号"];
+
+  function rng(seed) {
+    return function () {
+      seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+      let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+
+  function pickStatus(r) {
+    let x = r() * 100;
+    for (const [s, p] of STATUSES) { if ((x -= p) <= 0) return s; }
+    return STATUSES[0][0];
+  }
+
+  const pad = n => String(n).padStart(2, "0");
+  function stamp(base, offsetSeconds) {
+    const d = new Date(base.getTime() + offsetSeconds * 1000);
+    return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} `
+         + `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+  }
+
+  function makeRows(startLine, count, seed) {
+    const r = rng(seed);
+    const base = new Date(Date.UTC(2026, 9, 14, 1, 12, 33));
+    const rows = [];
+    for (let i = 0; i < count; i++) {
+      rows.push({
+        n: startLine + i,
+        ts: stamp(base, i * 17 + Math.floor(r() * 6)),
+        id: String(8823194 + i * 7 + Math.floor(r() * 3)),
+        cust: NAMES[Math.floor(r() * NAMES.length)],
+        status: pickStatus(r),
+        amount: (12 + r() * 9987).toFixed(2),
+        currency: "CNY",
+        city: CITIES[Math.floor(r() * CITIES.length)],
+        address: AREAS[Math.floor(r() * AREAS.length)],
+        channel: CHANNELS[Math.floor(r() * CHANNELS.length)],
+        coupon: i % 4 === 0 ? "—" : "C10-" + (8820 + i * 3),
+        ip: `10.${24 + i % 7}.${(7 + i * 5) % 250}.${(33 + i * 13) % 240}`,
+        note: NOTES[(i * 3) % NOTES.length]
+      });
+    }
+    return rows;
+  }
+
+  const ROWS_A = makeRows(1204551, 19, 41);
+  const ROWS_B_ALL = makeRows(2401120, 26, 97).map((row, i) =>
+    i % 6 === 4 ? { ...row, city: CITIES[1 + i % 6] } : { ...row, city: "上海" });
+  const ROWS_B = ROWS_B_ALL.filter(r => r.city === "上海").slice(0, 17);
+
+  const BOOKMARKS = [1204556, 1204562, 1205108, 2401124, 2401131, 2401140];
+  const BOOKMARK_PREVIEW = [
+    "已支付 · 1,280.00 · 上海 · App",
+    "退款中 · 328.00 · 杭州 · H5",
+    "已取消 · 0.00 · 北京 · 小程序",
+    "待支付 · 4,120.00 · 上海 · POS",
+    "已支付 · 96.00 · 上海 · App",
+    "超时关闭 · 780.00 · 上海 · 客服代下单"
+  ];
+
+  const STATS = {
+    status: {
+      title: "status", kind: "文本列", nonEmpty: "2,846,103 / 2,846,103", distinct: "5", empty: "0",
+      scope: "整个文件 · 2,846,104 行",
+      values: [
+        ["已支付", "1,284,401", "45.1%", 100],
+        ["待支付", "612,884", "21.5%", 48],
+        ["已取消", "498,120", "17.5%", 39],
+        ["退款中", "281,442", "9.9%", 22],
+        ["超时关闭", "169,256", "5.9%", 13]
+      ]
+    },
+    statusFiltered: {
+      title: "status", kind: "文本列 · 筛选结果", nonEmpty: "214,806 / 214,806", distinct: "5", empty: "0",
+      scope: "筛选结果 · 214,806 行",
+      values: [
+        ["已支付", "97,952", "45.6%", 100],
+        ["待支付", "44,894", "20.9%", 46],
+        ["已取消", "36,517", "17.0%", 37],
+        ["退款中", "21,266", "9.9%", 22],
+        ["超时关闭", "14,177", "6.6%", 14]
+      ]
+    },
+    city: {
+      title: "city", kind: "文本列", nonEmpty: "2,846,091 / 2,846,103", distinct: "38", empty: "12",
+      scope: "整个文件 · 2,846,104 行",
+      values: [
+        ["上海", "214,806", "7.5%", 100],
+        ["杭州", "203,114", "7.1%", 95],
+        ["北京", "198,442", "7.0%", 92],
+        ["深圳", "186,930", "6.6%", 87],
+        ["成都", "154,208", "5.4%", 72]
+      ]
+    },
+    amount: {
+      title: "amount", kind: "数值列", nonEmpty: "2,846,103 / 2,846,103",
+      min: "0.00", median: "1,180.40", mean: "2,731.40", max: "9,999.00",
+      scope: "整个文件 · 2,846,104 行",
+      buckets: [109, 197, 226, 240, 231, 218, 203, 187, 171, 154, 139, 125,
+                110, 97, 85, 74, 63, 54, 45, 37, 30, 23, 17, 11]
+    }
+  };
+
+  const state = { mode:"table", theme:"light", ptab:"stats", panel:true, col:"status" };
+  const esc = s => String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+
+  function headerHtml() {
+    const cells = COLS.map(c => {
+      const clickable = ["status","amount","city"].includes(c.key);
+      const on = state.col === c.key ? " on" : "";
+      return `<div class="hcell${c.num ? " num" : ""}${clickable ? " click" : ""}${on}"`
+           + ` style="width:${c.w}px" data-col="${c.key}" title="${c.name}">`
+           + `<span>${c.name}</span></div>`;
+    }).join("");
+    return `<div class="hgutter"></div>${cells}`;
+  }
+
+  function rowHtml(r) {
+    const marked = BOOKMARKS.includes(r.n) ? `<span class="mark"><i></i></span>` : `<span class="mark"></span>`;
+    const cells = COLS.map(c => {
+      const cls = `cell${c.mono ? " mono" : ""}${c.num ? " num" : ""}${c.key === "note" ? " dim" : ""}`;
+      return `<div class="${cls}" style="width:${c.w}px"><span class="v">${esc(r[c.key])}</span></div>`;
+    }).join("");
+    return `<div class="row" data-n="${r.n}">`
+         + `<div class="gut">${marked}<span class="ln">${r.n}</span></div>${cells}</div>`;
+  }
+
+  function visibleRows() {
+    return state.mode === "filter" ? ROWS_B : ROWS_A;
+  }
+
+  function renderTable() {
+    document.getElementById("thead").innerHTML = headerHtml();
+    document.getElementById("tbody").innerHTML = visibleRows().map(rowHtml).join("");
+    const rect = document.getElementById("selrect");
+    if (state.mode === "table") {
+      const left = 80 + COLS.slice(0, 2).reduce((a, c) => a + c.w, 0);
+      const width = COLS.slice(2, 7).reduce((a, c) => a + c.w, 0);
+      rect.hidden = false;
+      rect.style.left = `${left}px`;
+      rect.style.top = `${28 + 4 * 24}px`;
+      rect.style.width = `${width}px`;
+      rect.style.height = `${3 * 24}px`;
+    } else {
+      rect.hidden = true;
+    }
+  }
+
+  function statsHtml(s) {
+    if (s.buckets) {
+      const max = Math.max(...s.buckets);
+      const bars = s.buckets.map(v => `<div class="col"><i style="height:${Math.max(3, Math.round(v / max * 100))}%"></i></div>`).join("");
+      return `<div class="stats">
+        <div class="stats-sum"><b>${s.title}</b><span class="sep">·</span>${s.kind}
+          <span class="sep">·</span>非空 ${s.nonEmpty}
+          <span class="sep">·</span>最小 ${s.min}<span class="sep">·</span>中位 ${s.median}
+          <span class="sep">·</span>平均 ${s.mean}<span class="sep">·</span>最大 ${s.max}
+          <span class="grow"></span><span class="scope">${s.scope}</span></div>
+      </div>
+      <div class="hist">
+        <div class="bars">${bars}</div>
+        <div class="haxis"><span>0</span><span>5,000</span><span>9,999</span></div>
+      </div>`;
+    }
+    const rows = s.values.map(([name, count, share, pct]) => `
+      <div class="value-row">
+        <span class="vname">${esc(name)}</span>
+        <span class="track"><i style="width:${pct}%"></i></span>
+        <span class="vcount">${count}</span>
+        <span class="vshare">${share}</span>
+      </div>`).join("");
+    return `<div class="stats">
+      <div class="stats-sum"><b>${s.title}</b><span class="sep">·</span>${s.kind}
+        <span class="sep">·</span>非空 ${s.nonEmpty}
+        <span class="sep">·</span>唯一 ${s.distinct}
+        <span class="sep">·</span>空值 ${s.empty}
+        <span class="grow"></span><span class="scope">${s.scope}</span></div>
+      ${rows}
+    </div>`;
+  }
+
+  function marksHtml() {
+    return BOOKMARKS.map((n, i) => `
+      <div class="mark-row"><span class="bm"><i></i></span><span class="n">${n}</span>
+      <span class="src">${BOOKMARK_PREVIEW[i]}</span></div>`).join("");
+  }
+
+  function renderPanel() {
+    document.querySelectorAll(".ptab").forEach(t =>
+      t.classList.toggle("on", t.dataset.ptab === state.ptab));
+    const body = document.getElementById("panel-body");
+    if (state.ptab === "marks") { body.innerHTML = marksHtml(); return; }
+    let key = state.col;
+    if (state.mode === "filter" && key === "status") key = "statusFiltered";
+    body.innerHTML = statsHtml(STATS[key] || STATS.status);
+  }
+
+  function renderChrome() {
+    document.body.dataset.state = state.mode;
+    document.body.dataset.theme = state.theme;
+    document.body.dataset.panel = state.panel ? "1" : "0";
+    document.querySelectorAll("[data-state-btn]").forEach(b =>
+      b.setAttribute("aria-pressed", String(b.dataset.stateBtn === state.mode)));
+    document.querySelectorAll("[data-theme-btn]").forEach(b =>
+      b.setAttribute("aria-pressed", String(state.theme === "dark")));
+    const left = {
+      table: "已选 3 行 × 5 列 · 15 单元格 · 412 字符",
+      numeric: "已选 1 列 · 2,846,103 个非空值",
+      filter: "筛选 城市:上海 · 显示 214,806 行"
+    }[state.mode];
+    document.getElementById("stat-left").textContent = left;
+    document.getElementById("stat-range").textContent =
+      `${visibleRows()[0].n.toLocaleString("en-US")}–${visibleRows().at(-1).n.toLocaleString("en-US")}`;
+    document.getElementById("theme-toggle").innerHTML =
+      `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#${state.theme === "dark" ? "i-sun" : "i-moon"}"/></svg>`;
+  }
+
+  function renderAll() {
+    renderChrome();
+    renderTable();
+    renderPanel();
+  }
+
+  document.querySelectorAll("[data-state-btn]").forEach(b =>
+    b.addEventListener("click", () => {
+      state.mode = b.dataset.stateBtn;
+      state.panel = true;
+      state.ptab = "stats";
+      state.col = state.mode === "numeric" ? "amount" : "status";
+      renderAll();
+    }));
+  document.querySelectorAll("[data-theme-btn]").forEach(b =>
+    b.addEventListener("click", () => {
+      state.theme = state.theme === "dark" ? "light" : "dark";
+      renderAll();
+    }));
+  document.getElementById("theme-toggle").addEventListener("click", () => {
+    state.theme = state.theme === "dark" ? "light" : "dark";
+    renderAll();
+  });
+  document.querySelectorAll(".ptab").forEach(t =>
+    t.addEventListener("click", () => { state.ptab = t.dataset.ptab; state.panel = true; renderAll(); }));
+  document.getElementById("panel-close").addEventListener("click", () => {
+    state.panel = false; renderAll();
+  });
+  document.getElementById("thead").addEventListener("click", e => {
+    const head = e.target.closest(".hcell.click");
+    if (!head) return;
+    state.col = head.dataset.col;
+    state.ptab = "stats";
+    state.panel = true;
+    renderAll();
+  });
+
+  const params = new URLSearchParams(location.search);
+  if (params.get("state") === "filter") { state.mode = "filter"; state.col = "status"; }
+  if (params.get("state") === "numeric") { state.mode = "numeric"; state.col = "amount"; }
+  if (params.get("theme")) state.theme = params.get("theme");
+  if (params.get("bare") === "1") document.body.dataset.bare = "1";
+  renderAll();
+</script>
+</body>
+</html>

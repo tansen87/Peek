@@ -15,7 +15,7 @@ use gpui_kit::{
   px, size,
 };
 
-use crate::app::{Panel, PeekApp};
+use crate::app::{BottomTab, Panel, PeekApp};
 
 /// Build the window the way the application does.
 ///
@@ -1438,3 +1438,607 @@ fn clicking_back_into_the_field_restores_the_caret(cx: &mut TestAppContext) {
   teardown(&mut cx);
 }
 
+/// A `.csv` opens as a table: names from the first row, widths from the sample,
+/// and the amount column recognised as numeric so it can be right aligned.
+#[gpui_kit::test]
+fn opening_a_csv_builds_a_table_with_a_header(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("orders.csv");
+  std::fs::write(
+    &path,
+    "id,city,amount\n1,上海,12.00\n2,杭州,30.50\n3,上海,9.00\n",
+  )
+  .unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  app.update(&mut cx, |app, _| {
+    assert!(app.is_table_mode(), "a CSV opens in the table view");
+    let table = app.table().expect("a column model");
+    assert_eq!(table.delimiter, ',');
+    assert_eq!(table.names.len(), 3);
+    assert_eq!(table.names[1].as_ref(), "city");
+    assert!(table.numeric[0], "id is numeric");
+    assert!(table.numeric[2], "amount is numeric");
+    assert!(!table.numeric[1], "city is text");
+    assert!(table.widths.iter().all(|width| *width >= 72.0));
+  });
+  assert!(
+    cx.update(|window, _| window.try_find(("th", 1usize)).is_some()),
+    "the header cell for the second column is painted"
+  );
+  teardown(&mut cx);
+}
+
+/// A rectangle of cells copies as TSV, the paste format a spreadsheet expects.
+#[gpui_kit::test]
+fn selecting_a_rectangle_copies_tsv(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("orders.csv");
+  std::fs::write(
+    &path,
+    "id,city,amount\n1,上海,12.00\n2,杭州,30.50\n3,上海,9.00\n",
+  )
+  .unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  app.update_in(&mut cx, |app, _, cx| {
+    app.select_cell(1, 1, false, cx);
+    app.select_cell(2, 2, true, cx);
+  });
+
+  let tsv = app
+    .read_with(&mut cx, |app, _| app.selection_tsv())
+    .expect("a selected block");
+  assert_eq!(tsv, "上海\t12.00\n杭州\t30.50");
+
+  let summary = app
+    .read_with(&mut cx, |app, _| app.selection_summary())
+    .expect("a selection summary");
+  assert!(
+    summary.starts_with("已选 2 行 × 2 列"),
+    "status bar reports the rectangle, got {summary:?}"
+  );
+
+  cx.update(|window, cx| {
+    let handle = app.read(cx).focus_handle.clone();
+    handle.focus(window, cx);
+    let _ = window.draw(cx);
+  });
+  cx.simulate_keystrokes("ctrl-c");
+  let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+  assert_eq!(
+    copied.as_deref(),
+    Some("上海\t12.00\n杭州\t30.50"),
+    "Ctrl+C copies the rectangle, not the raw line"
+  );
+  teardown(&mut cx);
+}
+
+/// Bookmarks are row-level: the shortcut marks the focused cell's row, and the
+/// gutter paints a bar for it.
+#[gpui_kit::test]
+fn bookmarks_mark_a_row_and_step_between_marks(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("bookmarks.csv");
+  std::fs::write(
+    &path,
+    "id,city\n1,上海\n2,杭州\n3,成都\n4,北京\n5,深圳\n",
+  )
+  .unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  app.update_in(&mut cx, |app, _, cx| {
+    app.select_cell(2, 0, false, cx);
+    app.toggle_bookmark(cx);
+  });
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.tabs[0].marks, vec![3], "row index 2 is line 3");
+  });
+
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  assert!(
+    cx.update(|window, _| window.try_find(("tgutter", 2usize)).is_some()),
+    "the gutter paints the marked row"
+  );
+
+  app.update_in(&mut cx, |app, window, cx| {
+    app.step_bookmark(true, window, cx);
+    assert!(app.status.contains("第 3 行"), "stepping lands on the mark");
+  });
+
+  app.update_in(&mut cx, |app, _, cx| {
+    app.select_cell(2, 0, false, cx);
+    app.toggle_bookmark(cx);
+  });
+  app.update(&mut cx, |app, _| {
+    assert!(app.tabs[0].marks.is_empty(), "the same shortcut removes it");
+  });
+  teardown(&mut cx);
+}
+
+/// Column statistics run over the whole file and land in the shared bottom
+/// strip, which switches to the 统计 tab.
+#[gpui_kit::test]
+fn column_statistics_fill_the_bottom_panel(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("stats.csv");
+  std::fs::write(
+    &path,
+    "id,status,amount\n1,paid,10\n2,paid,20\n3,open,30\n4,paid,40\n",
+  )
+  .unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  app.update_in(&mut cx, |app, _, cx| {
+    app.column_stats_blocking(1, cx).expect("text stats");
+  });
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.bottom_tab, BottomTab::Stats);
+    assert!(app.bottom_open);
+    match app.table().and_then(|table| table.stats.as_ref()) {
+      Some(crate::csv::ColumnStats::Text { top, .. }) => {
+        assert_eq!(top[0], ("paid".to_string(), 3));
+      }
+      other => panic!("expected text statistics, got {other:?}"),
+    }
+  });
+
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  assert!(
+    cx.update(|window, _| window.try_find(("stat", 0usize)).is_some()),
+    "the top-values row is painted"
+  );
+
+  app.update_in(&mut cx, |app, _, cx| {
+    app.column_stats_blocking(2, cx).expect("numeric stats");
+  });
+  app.update(&mut cx, |app, _| {
+    match app.table().and_then(|table| table.stats.as_ref()) {
+      Some(crate::csv::ColumnStats::Number { min, max, .. }) => {
+        assert_eq!(*min, 10.0);
+        assert_eq!(*max, 40.0);
+      }
+      other => panic!("expected numeric statistics, got {other:?}"),
+    }
+  });
+  teardown(&mut cx);
+}
+
+/// Clicking a header is the whole entry point for statistics: it selects the
+/// column, opens the panel and starts the scan on the background executor.
+#[gpui_kit::test]
+fn clicking_a_header_scans_that_column(cx: &mut TestAppContext) {  let dir = temp_dir();
+  let path = dir.path().join("header.csv");
+  std::fs::write(
+    &path,
+    "id,status,amount\n1,paid,10\n2,paid,20\n3,open,30\n4,paid,40\n",
+  )
+  .unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  cx.update(|window, cx| window.click(("th", 1usize), cx));
+  settle(&app, &mut cx, |app| {
+    app.table().and_then(|table| table.stats.as_ref()).is_some()
+  });
+
+  app.update(&mut cx, |app, _| {
+    assert_eq!(
+      app.bottom_tab,
+      BottomTab::Stats,
+      "the panel follows the header click"
+    );
+    assert_eq!(
+      app.table().and_then(|table| table.stats_col),
+      Some(1),
+      "the clicked column is the one with statistics"
+    );
+    assert!(!app.stats_scanning, "the scan finished");
+    assert!(!app.busy, "and released the window lock");
+  });
+  teardown(&mut cx);
+}
+
+/// Filtering narrows the grid but keeps the file's line numbers, and closing
+/// the strip restores the full file instead of leaving a half-view.
+#[gpui_kit::test]
+fn filtering_keeps_original_line_numbers_and_restores(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("filter.csv");
+  std::fs::write(
+    &path,
+    "id,city,amount\n1,上海,10\n2,杭州,20\n3,上海,30\n4,杭州,40\n5,上海,50\n6,杭州,60\n",
+  )
+  .unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  app.update_in(&mut cx, |app, window, cx| {
+    app.open_panel(Panel::Filter, window, cx);
+    app.filter_query
+      .update(cx, |state, cx| state.set_value("city=上海", window, cx));
+    // The blocking twin runs the same scan without owning the executor.
+    app.filter_blocking(cx).expect("filter should succeed");
+  });
+
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.filter.as_ref().map(|filter| filter.total), Some(6));
+    assert_eq!(app.list_len(), 3, "three rows kept");
+    assert_eq!(
+      app.line_number_at(0),
+      Some(2),
+      "the first kept row is still file line 2"
+    );
+    assert_eq!(app.absolute_row(1), Some(3), "then line 4's row index");
+    assert_eq!(app.view_index_of_absolute(5), Some(2));
+    assert_eq!(app.view_index_of_absolute(2), None, "a hidden row has no view index");
+  });
+
+  // The kept window loads by offset, without the exact line index.
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  settle(&app, &mut cx, |app| !app.lines.is_empty());
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.lines[0], "1,上海,10");
+    assert_eq!(app.lines[1], "3,上海,30");
+  });
+
+  // A search hit on a filtered-out row cannot be revealed, and says so.
+  app.update_in(&mut cx, |app, window, cx| {
+    app.reveal_line(3, window, cx);
+    assert!(app.status.contains("已被筛选隐藏"), "got {:?}", app.status);
+  });
+
+  app.update_in(&mut cx, |app, window, cx| app.close_panel(window, cx));
+  app.update(&mut cx, |app, _| {
+    assert!(app.filter.is_none(), "closing the strip clears the filter");
+    // Seven written lines plus the position after the trailing newline, which
+    // `LineIndexer` has always counted (docs/index.md §6).
+    assert_eq!(app.list_len(), 8, "the whole file is back");
+  });
+  teardown(&mut cx);
+}
+
+/// A wide, tall `.csv` for the frozen-layer tests: the columns overflow the
+/// window (so the table can scroll sideways) and the rows overflow it too.
+fn wide_csv(path: &std::path::Path, rows: usize) {
+  use std::io::Write;
+  let mut file = std::fs::File::create(path).unwrap();
+  writeln!(file, "id,alpha,beta,gamma,delta,epsilon").unwrap();
+  for i in 0..rows {
+    writeln!(
+      file,
+      "{i},{},{},{},{},{}",
+      "a".repeat(60),
+      "b".repeat(60),
+      "c".repeat(60),
+      "d".repeat(60),
+      "e".repeat(60)
+    )
+    .unwrap();
+  }
+}
+
+/// Scroll the table's list to `(x, y)` and paint one frame.
+fn scroll_table(app: &Entity<PeekApp>, cx: &mut VisualTestContext, x: f32, y: f32) {
+  app.update(cx, |app, cx| {
+    app.scroll
+      .0
+      .borrow()
+      .base_handle
+      .set_offset(gpui_kit::point(px(x), px(y)));
+    cx.notify();
+  });
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+}
+
+/// The frozen row numbers must sit on the rows they number, at every scroll
+/// position, down to the sub-row pixel.
+///
+/// The offset the list paints with is negative, and casting it to a row index
+/// with `as usize` clamps at zero: the numbers stayed on the file's first rows
+/// (so they read as "one line under their content") while the cells scrolled
+/// away, and the leftover pixels were subtracted instead of added.
+#[gpui_kit::test]
+fn the_frozen_numbers_track_their_rows_while_the_table_scrolls(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("tall.csv");
+  wide_csv(&path, 200);
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  scroll_table(&app, &mut cx, 0., 0.);
+
+  // Not a multiple of the row height: the fractional part is the half of the
+  // bug that a whole-row-only test would miss.
+  for (scroll_y, first_data_row) in [(0., 0usize), (-24., 1), (-100., 4), (-1036., 43)] {
+    scroll_table(&app, &mut cx, 0., scroll_y);
+
+    let mut checked = 0;
+    for list_ix in first_data_row..first_data_row + 8 {
+      let gutter = cx.update(|window, _| {
+        window
+          .try_find(("tgutter", list_ix))
+          .map(|element| element.bounds())
+      });
+      // The list's item ids are absolute file rows, and the header's row is
+      // hidden above the list, so row `n` of the list is file row `n + 1`.
+      let row = cx.update(|window, _| {
+        window
+          .try_find(("trow", list_ix + 1))
+          .map(|element| element.bounds())
+      });
+      let (Some(gutter), Some(row)) = (gutter, row) else {
+        continue;
+      };
+      assert!(
+        (f32::from(gutter.origin.y) - f32::from(row.origin.y)).abs() < 0.5,
+        "at scroll {scroll_y} the number for list row {list_ix} is at {:?} \
+         but its cells are at {:?}",
+        gutter.origin.y,
+        row.origin.y
+      );
+      checked += 1;
+    }
+    assert!(checked >= 5, "at scroll {scroll_y} only {checked} rows lined up");
+  }
+  teardown(&mut cx);
+}
+
+/// Dragging the horizontal bar moves the columns left; the frozen header has to
+/// move with them, or the names stop being above their columns.
+///
+/// It applied the offset negated, so the strip walked the other way: the cells
+/// went left while the names went right, and the misalignment doubled with the
+/// scroll.
+#[gpui_kit::test]
+fn the_frozen_header_follows_the_columns_sideways(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("wide.csv");
+  wide_csv(&path, 40);
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  scroll_table(&app, &mut cx, 0., 0.);
+
+  for scroll_x in [0., -50., -140., -400.] {
+    scroll_table(&app, &mut cx, scroll_x, 0.);
+
+    for col in 0..5usize {
+      let header = cx.update(|window, _| {
+        window
+          .try_find(("th", col))
+          .map(|element| element.bounds())
+      });
+      // The first data row is file row 1, so its cells are `1 * 1024 + col`.
+      let cell = cx.update(|window, _| {
+        window
+          .try_find(("cell", 1024 + col as u64))
+          .map(|element| element.bounds())
+      });
+      let (Some(header), Some(cell)) = (header, cell) else {
+        // Scrolled far enough that the header left the clipped strip.
+        continue;
+      };
+      assert!(
+        (f32::from(header.origin.x) - f32::from(cell.origin.x)).abs() < 0.5,
+        "at scroll {scroll_x} header {col} is at {:?} but its column starts at {:?}",
+        header.origin.x,
+        cell.origin.x
+      );
+    }
+  }
+  teardown(&mut cx);
+}
+
+/// Whether a quad painted at `element`'s own origin is filled with `colour`.
+///
+/// The wash is a background, so a state assertion cannot see it: the selected
+/// row's cells and the number column each paint their own rect, and they are
+/// the two halves that disagreed.
+fn washed_at(
+  window: &mut gpui_kit::Window,
+  element: Bounds<gpui_kit::Pixels>,
+  colour: gpui_kit::Background,
+) -> bool {
+  // `painted_quads` is in device pixels; the layout bounds are logical ones.
+  let scale = window.scale_factor();
+  let left = f32::from(element.origin.x) * scale;
+  let top = f32::from(element.origin.y) * scale;
+  window.painted_quads().iter().any(|quad| {
+    (quad.bounds.origin.x.0 - left).abs() < 0.5
+      && (quad.bounds.origin.y.0 - top).abs() < 0.5
+      && quad.background == colour
+  })
+}
+
+/// Clicking a number in the table's frozen column selects that record.
+///
+/// The number column handed its own list index to `select_row` while the cells
+/// report `ix + header offset` (the header line is hidden above the list), so a
+/// click on "4" selected line 3's cells and the wash sat one row under the
+/// number.
+#[gpui_kit::test]
+fn clicking_a_table_row_number_picks_that_row(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("picked.csv");
+  std::fs::write(
+    &path,
+    "id,city,amount\n1,上海,10\n2,杭州,20\n3,成都,30\n4,北京,40\n",
+  )
+  .unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  // List row 2 is the third record — printed as line 4, "3,成都,30".
+  cx.update(|window, cx| window.click(("tgutter", 2usize), cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  app.update(&mut cx, |app, _| {
+    let selection = app.table().and_then(|table| table.selection);
+    assert_eq!(
+      selection.map(|selection| selection.focus.row),
+      Some(3),
+      "the pick is stored as the file row under the number, header included"
+    );
+    assert_eq!(
+      app.selection_tsv().as_deref(),
+      Some("3\t成都\t30"),
+      "Ctrl+C copies the record the number is printed next to"
+    );
+  });
+
+  let wash = cx.update(|_, cx| gpui_kit::Background::from(crate::theme::selection_wash(cx)));
+  let picked_line = |cx: &mut VisualTestContext, row: usize| {
+    let bounds = cx.update(|window, _| {
+      window
+        .try_find(("trow", row))
+        .map(|element| element.bounds())
+    });
+    bounds.expect("the row is on screen")
+  };
+
+  // File rows: 2 = the third record (line 3), 3 = the fourth (line 4).
+  let third = picked_line(&mut cx, 2);
+  let fourth = picked_line(&mut cx, 3);
+  assert!(
+    cx.update(|window, _| washed_at(window, fourth, wash)),
+    "the wash is on the row the number belongs to"
+  );
+  assert!(
+    !cx.update(|window, _| washed_at(window, third, wash)),
+    "the row above it must stay unselected"
+  );
+
+  let numbers = |cx: &mut VisualTestContext, list_ix: usize| {
+    cx.update(|window, _| {
+      window
+        .try_find(("tgutter", list_ix))
+        .map(|element| element.bounds())
+    })
+    .expect("the number is on screen")
+  };
+  let picked_number = numbers(&mut cx, 2);
+  let number_above = numbers(&mut cx, 1);
+  assert!(
+    cx.update(|window, _| washed_at(window, picked_number, wash)),
+    "the number itself is picked"
+  );
+  assert!(
+    !cx.update(|window, _| washed_at(window, number_above, wash)),
+    "the number above it is not"
+  );
+  teardown(&mut cx);
+}
+
+/// Picking a column marks it with a rule under its name — and with nothing else.
+///
+/// `border_color` is one colour for all four edges, so the accent bottom border
+/// also recoloured the column separator: the picked header grew an amber line
+/// down its right side. The rule is a child now, so the only accent on the
+/// header is the horizontal one.
+#[gpui_kit::test]
+fn a_picked_header_column_is_marked_by_a_bottom_rule_only(cx: &mut TestAppContext) {
+  use gpui_kit::component::ActiveTheme as _;
+
+  let dir = temp_dir();
+  let path = dir.path().join("header-rule.csv");
+  std::fs::write(&path, "id,customer,amount\n1,a,10\n2,b,20\n").unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  assert!(
+    cx.update(|window, _| window.try_find(("th-rule", 1usize)).is_none()),
+    "no column is picked yet"
+  );
+
+  cx.update(|window, cx| window.click(("th", 1usize), cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  let cell = cx.update(|window, _| window.find(("th", 1usize)).bounds());
+  let rule = cx
+    .update(|window, _| window.try_find(("th-rule", 1usize)).map(|e| e.bounds()))
+    .expect("the picked column carries a rule");
+  for col in [0usize, 2] {
+    assert!(
+      cx.update(|window, _| window.try_find(("th-rule", col)).is_none()),
+      "only the picked column is marked, col {col} has a rule too"
+    );
+  }
+
+  // Nothing tall enough to be a vertical line is painted in the accent colour
+  // over the column — that is the edge the reader complained about.
+  let accent = cx.update(|_, cx| gpui_kit::Background::from(cx.theme().warning));
+  let scale = cx.update(|window, _| window.scale_factor());
+  let tall_accent: Vec<String> = cx.update(|window, _| {
+    let left = f32::from(cell.origin.x) * scale;
+    let right = f32::from(cell.right()) * scale;
+    window
+      .painted_quads()
+      .iter()
+      .filter(|quad| quad.background == accent)
+      .filter(|quad| quad.bounds.size.height.0 / scale > 2.0)
+      .filter(|quad| {
+        let x = quad.bounds.origin.x.0;
+        x >= left - 1.0 && x <= right + 1.0
+      })
+      .map(|quad| format!("{:?}", quad.bounds))
+      .collect()
+  });
+  assert!(
+    tall_accent.is_empty(),
+    "the picked header must not paint a vertical accent bar, found {tall_accent:?}"
+  );
+
+  // The rule is the cell's width, one pixel tall, sitting on the bottom edge.
+  assert!(
+    (f32::from(rule.bottom()) - f32::from(cell.bottom())).abs() < 0.5,
+    "the rule sits on the bottom edge: rule {:?} cell {:?}",
+    rule,
+    cell
+  );
+  assert!(
+    (f32::from(rule.size.height) - 1.0).abs() < 0.5,
+    "the rule is a hairline, got {:?}",
+    rule.size.height
+  );
+  assert!(
+    (f32::from(rule.origin.x) - f32::from(cell.origin.x)).abs() < 0.5
+      && f32::from(rule.size.width) >= f32::from(cell.size.width) - 2.0,
+    "the rule spans the column: rule {:?} cell {:?}",
+    rule,
+    cell
+  );
+
+  teardown(&mut cx);
+}

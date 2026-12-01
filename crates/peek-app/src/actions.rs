@@ -10,7 +10,7 @@ use std::ops::Range;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 
-use crate::app::{Panel, PeekApp};
+use crate::app::{BottomTab, Panel, PeekApp};
 use crate::text_ops;
 
 impl PeekApp {
@@ -42,6 +42,7 @@ impl PeekApp {
       // nothing to dismiss, the grid keeps its scroll position and stays live.
       let handle = match panel {
         Panel::Goto => self.goto_line.read(cx).focus_handle(cx),
+        Panel::Filter => self.filter_query.read(cx).focus_handle(cx),
         _ => self.query.read(cx).focus_handle(cx),
       };
       handle.focus(window, cx);
@@ -65,8 +66,14 @@ impl PeekApp {
       return;
     }
     let was_strip = self.panel.is_strip();
+    let was_filter = self.panel == Panel::Filter;
     self.panel = Panel::None;
     window.close_all_dialogs(cx);
+    if was_filter {
+      // Esc on the filter bar means "stop filtering", not "hide the input but
+      // keep the narrowed grid".
+      self.clear_filter(window, cx);
+    }
     if was_strip {
       // The strip's input held the caret; with the strip gone the keyboard
       // belongs to the grid again, or the next Ctrl+F would land nowhere.
@@ -177,6 +184,8 @@ impl PeekApp {
               this.total_matches = total;
               this.matches = matches;
               this.current_match = 0;
+              this.bottom_open = true;
+              this.bottom_tab = BottomTab::Matches;
               this.status = match total {
                 0 => "整个文件没有匹配".into(),
                 n => format!("{n} 处匹配").into(),
@@ -224,6 +233,8 @@ impl PeekApp {
         self.total_matches = total;
         self.matches = matches;
         self.current_match = 0;
+        self.bottom_open = true;
+        self.bottom_tab = BottomTab::Matches;
         self.status = match total {
           0 => "整个文件没有匹配".into(),
           n => format!("{n} 处匹配").into(),
@@ -328,6 +339,7 @@ impl PeekApp {
               window.close_all_dialogs(cx);
               this.load_window(0, window, cx);
               this.sync_title(window);
+              this.save_session_quiet(cx);
             }
             Err(e) => this.status = format!("重新打开失败: {e}").into(),
           }
@@ -422,6 +434,7 @@ impl PeekApp {
         self.panel = Panel::None;
         window.close_all_dialogs(cx);
         self.sync_title(window);
+        self.save_session_quiet(cx);
       }
       Err(e) => {
         self.sessions = sessions;

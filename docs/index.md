@@ -9,7 +9,7 @@
 > 2. 新增/删除模块、改变不变量、修掉一个坑 → 同步改这里,并写上是哪个测试盯着的.
 > 3. 不写教程,不写营销语.读者是模型,它只需要边界条件.
 >
-> 最后同步:2026-11-29(`cargo test -p peek` 40 项全绿时的状态).
+> 最后同步:2026-12-01(表格冻结表头/行号槽的滚动同步、行号点击选区、表头选中标记修复,`cargo test -p peek` 88 项全绿时的状态).
 
 ---
 
@@ -31,7 +31,7 @@ Peek 是一个 Windows 桌面大文件文本查看器(GB 级日志),单个 GPUI 
 | 运行(开发) | `cargo run -p peek` |
 | 带文件启动 | `cargo run -p peek -- "D:\logs\big.log"` |
 | 开日志 | `RUST_LOG=debug cargo run -p peek`(bash)/ `$env:RUST_LOG="debug"`(PowerShell) |
-| 全部测试 | `cargo test -p peek`(40 项,约 0.1s) |
+| 全部测试 | `cargo test -p peek`(88 项,约 0.3s) |
 | 单个测试 | `cargo test -p peek --lib ensure_range` |
 | 增量编译耗时 | 约 10 秒,时间基本花在链接 |
 
@@ -47,8 +47,11 @@ Cargo.lock                  已提交
 AGENTS.md                   AI 代理的入口(五条硬约束),指向本文件
 README.md                   用户视角的功能与快捷键;「开发」章节是运行手册
 docs/index.md               本文件
-docs/tauri-to-gpui-migration.md, docs/gpui-migration-plan.md
+docs/design/0001_tauri-to-gpui-migration.md, docs/design/0002_gpui-migration-plan.md
                             历史迁移方案,描述的是已删除的旧栈,只能当背景资料
+docs/design/0003_large-csv-workbench.md
+                            一期 CSV 表格的设计稿与实现清单(含未做项)
+docs/design/prototype/      设计原型(HTML)与三张原型图
 crates/large-text-core/     纯文件引擎:零 UI、零 GPUI 依赖(edition 2021)
   src/file_reader.rs          mmap、编码检测(UTF-8/UTF-16/GBK/GB18030/BIG5…)
   src/line_indexer.rs         增量行索引
@@ -58,7 +61,9 @@ crates/large-text-core/     纯文件引擎:零 UI、零 GPUI 依赖(edition 202
 crates/peek-app/            GPUI 应用(包名 peek,edition 2024)
   src/main.rs                 进程入口:日志、窗口、键位、托盘;`#![windows_subsystem = "windows"]` 让双击 exe 不再挂一个黑窗口(从终端启动仍继承 stderr,`RUST_LOG` 照常可见)
   src/lib.rs                  模块导出、actions! 声明、Focusable/Render
-  src/app.rs                  PeekApp 全部状态 + 开文件/取窗/标签/标题
+  src/app.rs                  PeekApp 全部状态 + 开文件/取窗/标签/标题 + 表格状态与列统计
+  src/csv.rs                  CSV 列模型:分隔符识别、RFC 4180 切分、列宽/数字列采样、筛选条件解析
+  src/session_state.rs        工作区快照(打开的标签/编码/位置/书签/视图)与最近列表,逐行 key=value
   src/actions.rs              面板开关、搜索、跳转、换编码、替换 + Matcher
   src/session.rs              FileSession/SessionStore、行边界、流式替换、格式化
   src/text_ops.rs             原 8 个 tauri command 的纯函数版 + resolve_path
@@ -114,6 +119,14 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 | `sessions` | `SessionStore`,按 `PathBuf` 缓存 mmap 与行索引;换编码/替换后必须 `reopen` |
 | `scroll` | `UniformListScrollHandle`(列表自绘滚动) |
 | `panel` | `Panel::{None, Find, Replace, Goto, Encoding}`,取代旧版的 5 个布尔 |
+| `view_mode` | `Text` / `Table`。`.csv`/`.tsv` 打开即 `Table`;工具栏「表格 / 文本」可切回原文 |
+| `bottom_tab`, `bottom_open` | 底部面板的当前标签(匹配/统计/书签)与开关;三者共用同一个分割高度 |
+| `stats_scanning` | 整文件列统计正在飞;期间 `busy = true`,网格不再取窗,同一时刻只有一个扫描 |
+| `TabState.csv` | 列模型:分隔符、是否表头、列名/列宽/数字列、选区、统计结果。`None` = 纯文本 |
+| `TabState.marks` | 书签,1-based 行号、升序;表格模式下仍是行级(一行 = 一条记录) |
+| 表头偏移 | 表格模式把第 1 行(表头)固定在上方,列表行数 = `list_len() - 1`;`line_at`/`ensure_range`/`scroll_to_item` 都要加/减这个偏移 |
+| `filter`, `filter_scanning`, `filter_pending` | 列筛选结果(保留行的原行号 + 字节偏移)、扫描守卫、扫描期间输入的新查询 |
+| `recent`, `pending_restore` | 最近 8 个文件;启动恢复时等待文件打开后补齐书签/位置/视图模式 |
 | `pending_panel`, `pending_file_dialog`, `pending_path` | 只有 `&mut App` 没有 `Window` 时的请求,在**下一帧的 `main_view` 开头**消费 |
 | `focus_handle` | 根节点必须有;否则窗口里只剩输入框时 `Ctrl+F` 之类进不了视图 |
 | `_enter_*`, `_change_query`, `_encoding_pick` | 订阅,持有到 app 生命周期;删了会话框就不响应回车/输入 |
@@ -145,6 +158,21 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 - 快捷键链路:`main.rs` 的 `KeyBinding` → `lib.rs` 的 `actions!` → `main_view` 根节点 `on_action`.根节点的 `on_action` 是 **capture** 语义,否则 `InputState` 会在冒泡阶段吞掉 `Ctrl+F/H/G`.
 - **网格里的一行是可选中文本,不是画上去的字形.** 每一行用 `gpui_kit::base::SelectableText`(`ElementId` = `("line", ix)`,用绝对行号,滚动时不换身份)而不是 `StyledText`:由此获得窗口级文本选择(拖选、双击选词、三击选整行)与 `Ctrl+C`.复制链路不在本仓库里——base `Root` 挂了 `TextSelectionLayer` 并把 `ctrl-c` 绑到 `Copy`,它取 `TextSelection::selected_text` 写剪贴板;`Ctrl+C` 落在输入框里时由输入框自己的 `Input` context 先接走,不会串到网格.选区底色用 `theme::selection_wash`(=`theme.selection` 的 35%):`selection` 本身是实心琥珀,直接铺会和"当前命中"的实心块撞脸.`views::tests::dragging_over_the_grid_selects_and_copies_text` 钉住"拖选出来的就是 Ctrl+C 复制到的".
 - **点行号是"选中整行"的第二条路径**(`selected_row`).行号格子 `("gutter", ix)` 的点击把该行记进 `selected_row`,整行铺 `selection_wash`;**选中的行在 `.hover` 里不再上色**(否则 hover 盖住 wash,见 §9 坑 9),行号格子也不再画自己的 `gutter` 底,色带从行号连到文字;`Ctrl+C` 由 `main_view` 根节点的 `on_action::<input::Copy>` 处理:没有真实文本选择时才复制这一行.**Action 监听器默认消费 action**——不复制时必须 `cx.propagate()`,否则 base `Root` 的复制永远收不到,拖选复制会静默失效(踩过一次).反过来,在文本列按下(`("line-text", ix)` 的 `on_mouse_down`)或 `reveal_line`(箭头步进/结果行点击/跳行)都会清掉 `selected_row`,两条"选择"不会同时亮.
+- **表格模式(`ViewMode::Table`)是另一套选择模型**.`.csv`/`.tsv` 打开自动进入:表头固定 28px、行号槽用 absolute 覆盖层冻结(只读 `base_handle.offset()`,不读文件),单元格按列宽排布.
+  - 表头/行号槽是**纯布局层**:表头按 `offset().x` 平移,行号槽按 `offset().y` 定位;不要在渲染里取行、读磁盘或改 `window_start`.
+  - **`offset()` 是"内容被平移了多少",所以它是负的**(向下/向右滚过之后).表头直接用它做 `ml`(`ml(px(offset.x))`,不要取反,§9 坑 10);行号槽要**先取反**得到 `scroll_top = -offset().y`,再 `floor` 成行号 + 取余做亚行位移.对它做 `as usize` 会饱和到 0(负数浮点转整数不是回绕),行号就永远停在文件开头——"序号总比内容晚一行"的成因.
+  - 行号槽只画"够铺满视口"的行数:行数从 `base_handle.bounds().size.height / ROW_HEIGHT` 算,并保底 60 行(首帧列表还没上报视口).不要再写死 60:高分屏上会算不够,号列在半屏处断掉.
+  - 表头占第 1 行,列表从第 2 行开始:`table_header_offset()` 是 1,`ensure_range` 收到的是 `range + offset`,`reveal_line` 的 `scroll_to_item` 减回去.
+  - **选区的行号是"单元格的行键" `ix + offset`**(有表头时就是原文件行;筛选时 `offset` 为 0,即保留行下标).`select_cell`/`select_row` 存的、`selection_tsv`/`selected_block`/`bookmark_target` 读的都是它.行号槽的循环变量是**列表下标** `list_ix`,比行键小一个表头偏移——把它直接传给 `select_row` 或拿来和 `selection.top()` 比,点击"4"就会选中第 3 行的内容(§9 坑 10).
+  - 单元格是选择单位:单击选中、`Shift` 单击扩成矩形、按住拖动继续扩;`Ctrl+C` 走 `selection_tsv()` 复制 TSV(`get_lines` 的窗口外那一截会被截断);状态栏左显示"已选 R 行 × C 列".
+  - 表格模式**没有**自由文本拖选(与 `SelectableText` 互斥);`Ctrl+Shift+T` 或工具栏切回 `Text` 恢复原文选择.
+  - 点表头 = 选中列 + 底部「统计」;统计是一次整文件扫描(`text_ops::column_stats`),文本列给 Top 5,数字列给最小/中位/平均/最大 + 24 桶直方图.扫描期间 `busy = true` 且旧结果保留.
+  - 选中列的标记只有**底部一条横线**(`("th-rule", col)` 这个 absolute 子元素,1px `warning`),右侧那条列分隔线必须保持 `hairline`.别用 `border_b_1().border_color(accent)`:`border_color` 是四边共用一个颜色,右边线也会被染成琥珀色(§9 坑 11).顺带:用 border 画横线会让单元格内容盒少 1px,选中瞬间文字会跳一下.
+  - 底部面板是匹配/统计/书签三个标签,`bottom_open` 控制显隐;`clear-search` 这个 id 仍在关闭按钮上(测试用).
+- **列筛选改变了"列表下标"的含义**.`filter.is_some()` 时 `list_len()` = 保留行数,`window_start` 是保留行下标,`line_at` 仍在列表空间;`absolute_row` 是唯一的翻译函数,行号槽/状态栏用 `line_number_at` 显示原文件行号.列表的行由 `load_filtered_window` 按字节偏移读取(`text_ops::read_lines_at_offsets`),不经过 `get_lines`,也不要求精确行号索引.
+  - 筛选扫描(`text_ops::filter_file`)只保留 `line + offset`,上限 200 万行;UTF-16 直接拒绝.
+  - `Esc` / 关闭条 = 清空筛选并回到当前保留行对应的原文件行;打开查找会先关筛选,两者不叠加.
+  - 单元格选区/书签都按"列表下标"或"原行号"各自存储:选区跟列表走,书签跟文件走,`bookmark_target` 负责翻译.
 - **查找/替换/跳转住在网格上方的条里，不是弹窗**（`Panel::{Find,Replace,Goto}` 走 `Panel::is_strip()`，只有编码还是对话框）。原因：模态盖住的正是被搜索的行，且焦点陷阱让网格不可用。条内交互：
   - 输入即搜，**搜的就是整个文件**（`Change` 订阅 → `search_whole_file`）。没有「当前窗口」这种范围：曾经有两条搜索路径，命中数和结果列表一滚动就对不上，而 `SearchEngine` 本来就是 GB 文件能搜的前提。同一时刻只跑一个扫描（`searching`），扫描期间的新改动由完成回调处理——它拿「查询 + `case_sensitive` + `use_regex`」跟启动时比对，变过就按最新的一次重跑，所以最后一个 pattern 一定赢
   - 查找/替换是同一个条的两行，字段左边的 `find-mode` 按钮切换（图标即去向：`Replace` 表示去替换、`Search` 表示回查找）;工具栏的 `Ctrl+F`/`Ctrl+H` 只是从外面选模式。原来的「全文件」按钮已删——唯一的搜索就是全文件
@@ -194,7 +222,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 **坑 6:点「查找」直接闪退,报 `Duplicate a11y node id`.**
 `find_panel.rs` 的 `flag()` 里 `Label::new(text)` 没写 id → GPUI 退回用源码位置当 `ElementId`;`flag()` 被调用两次(区分大小写 / 正则),两个 `Label` 拿到同一个 id、同一个父路径,于是同一个 a11y 节点被推两次.debug 构建里 `A11yNodeBuilder::can_push` 直接 panic(`0xc0000409`),release 里会静默丢节点.
 → 守卫:`flag()` 增加 `label_id` 参数,`Label::new(text).id(label_id)`.
-→ **测试测不出来**:`#[gpui_kit::test]` 的窗口从不激活 a11y(它由 AccessKit 在系统有 AT 客户端时点亮),所以 40 个测试全绿也照样崩.复查方式:临时把 `gpui-pre/src/window.rs` 里的 `a11y_active_flag` 初始值改成 `true`、`cargo clean -p gpui-pre` 后重建,再手动点开每个面板(或让启动代码直接 `open_panel`);确认无 `Duplicate a11y node id` 后**务必还原**该文件并再 `cargo clean -p gpui-pre` 一次(cargo 不会因为 registry 源码被改而自动重编).
+→ **测试测不出来**:`#[gpui_kit::test]` 的窗口从不激活 a11y(它由 AccessKit 在系统有 AT 客户端时点亮),所以所有测试全绿也照样崩.复查方式:临时把 `gpui-pre/src/window.rs` 里的 `a11y_active_flag` 初始值改成 `true`、`cargo clean -p gpui-pre` 后重建,再手动点开每个面板(或让启动代码直接 `open_panel`);确认无 `Duplicate a11y node id` 后**务必还原**该文件并再 `cargo clean -p gpui-pre` 一次(cargo 不会因为 registry 源码被改而自动重编).
 → 已按此方法验过四个面板(find/replace/goto/encoding)且同时打开 30 行文件(覆盖行网格).
 
 **坑 7:「区分大小写」「正则表达式」两个勾选框点了没反应.**
@@ -211,6 +239,19 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 行背景走 `.when(picked, bg(selection_wash))`,同一行还有 `.hover(bg(list_hover))`.hover 是**状态样式,永远画在基样式之上**,而刚点完行号时光标正停在这一行,于是 wash 被 hover 盖住;按键之后看起来"变对了",是因为 GPUI 默认在键盘输入后抑制 hover(直到下一次鼠标移动),hover 一撤,基样式才露出来.两个症状(点了没反应、按键才变色)是同一个原因.
 → 守卫:`.hover` 闭包里判断 `picked`,选中的行不再画 hover;行号格子在选中时也不画自己的 `gutter` 底(否则那一列的悬停/底色会截断色带),让 wash 从行号一直铺到文字.
 → 测试:`views::tests::a_picked_row_shows_its_wash_while_hovered`(先让鼠标停在该行,再点行号,直接读 `painted_quads` 里这一行的填充色).把 `.hover` 改回无条件上色,该断言立即失败——这类"画出来才知道"的 bug,状态断言是抓不住的.
+
+**坑 10:表格模式里序号总比内容晚一行;拖横向滚动条时表头往反方向跑;点序号 4 却选中第 3 行的内容.**
+三个独立错误,都出在"冻结层"跟列表对不齐的地方.
+(a) 行号槽:`offset().y` 滚下去之后是**负数**,`rows_scrolled as usize` 会饱和成 0(浮点转整数是截断+饱和,不是回绕/补码),于是 `first` 恒为 0、`frac` 恒为负的亚行余量(还被 `mt(px(-frac))` 变成向下推),行号永远从文件第一行开始画.表现:小滚一格正好晚一行,滚得越多差得越远.
+(b) 表头:列表把内容画在 `origin + offset.x`,所以表头也应该 `ml(px(offset.x))`;写成 `ml(px(-offset.x))` 之后表头与列反向平移,拖动条时"表头跟着动"且差距累加.
+(c) 行号槽的点击与高亮用的是循环变量 `list_ix`(列表下标),而单元格/`select_row`/`selection_tsv` 用的是**行键 `ix + offset`**;有表头时两者差 1,于是点"4"存下的是 3 —— 内容行全被上移一格(§7 的"选区的行号"那条).
+→ 守卫:`scroll_top = (-offset().y)` 取正后再 `floor` + 取余;表头直接用 `offset().x`;行号槽统一用 `row = list_ix + offset` 做 `select_row` 与 `picked` 判据(`line` 只用于显示和书签比对,筛选时走 `absolute_row`).号列行数按视口高度算(见 §7).
+→ 测试:`views::tests::the_frozen_numbers_track_their_rows_while_the_table_scrolls`(在 `0 / -24 / -100 / -1036` 四个位置逐行比 `("tgutter", ix)` 与 `("trow", ix+1)` 的 y,含亚行,差 >0.5px 即失败)、`the_frozen_header_follows_the_columns_sideways`(在四个横向偏移下比 `("th", col)` 与 `("cell", 1024+col)` 的 x)、`clicking_a_table_row_number_picks_that_row`(点 `("tgutter", 2)` 后断言 `selection.focus.row == 3`、`selection_tsv()` 是那一行的记录,并从 `painted_quads` 断言 wash 落在第 4 行/号 4 上而不是上面一行).三者都**取元素布局 bounds 或画出来的色块**,不是状态断言;把任一处改回去立即失败(报 `-24 时行号在 140px 而单元格在 92px` / `表头在 130px 而列在 30px` / `focus.row 是 2 期望 3`).
+
+**坑 11:选中表头时,右侧多出一条竖着的琥珀线.**
+表头单元格原来用 `border_b_1().border_color(accent)` 画选中横线.但 `border_color` 是**四边共用一个颜色**(GPUI 的 `border_style_methods!` 只生成一个 `border_color`,没有分边的 `border_b_color`),所以那条本来就存在的 `border_r_1` 列分隔线被一起染成了 `warning`:底部横线 + 右侧竖线两条标记.附带问题:多出来的 1px 底边会挤掉内容盒 1px,选中瞬间文字轻微上跳(实测单元格里的 absolute 子元素跟着从 y=90 挪到 89).
+→ 守卫:横线改成单元格的 absolute 子元素 `("th-rule", col)`,`left_0/right_0/bottom_0` + `h(px(1.))` + `bg(accent)`;单元格自己保持 `border_r_1().border_color(hairline)`,不再改边框颜色.
+→ 测试:`views::tests::a_picked_header_column_is_marked_by_a_bottom_rule_only`(点 `("th", 1)` 后:只有第 1 列有 `th-rule`、它 1px 高且贴单元格下沿、宽度≈列宽;并扫 `painted_quads` 断言列范围内没有高度 >2px 的 `warning` 色块).改回带边框的写法,该断言报 `found ["Bounds { … 152px × 54px }", …]`(27 逻辑像素高的整格琥珀块).
 
 ---
 
@@ -229,6 +270,12 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 | 想改 | 去这几个文件 |
 |---|---|
 | 行网格的样子(行高、行号列、命中高亮、拖选复制) | `views/main_view.rs`(`ROW_HEIGHT`、`GUTTER_WIDTH`、`line_grid`)+ `theme.rs` 的派生函数 |
+| 表格模式(表头、列宽、冻结行号、单元格选区) | `views/main_view.rs` 的 `table_area`/`table_header`/`table_list`/`table_gutter` + `app.rs` 的 `CellRange`/`table_header_offset` |
+| CSV 分隔符、切分、列宽与数字列判定 | `crates/peek-app/src/csv.rs`(纯函数,先加单测) |
+| 列统计(全文件扫描、Top 值、直方图) | `text_ops::column_stats` + `app.rs` 的 `start_column_stats`/`apply_column_stats` |
+| 书签(Alt+M / F2) | `app.rs` 的 `toggle_bookmark`/`step_bookmark` + 行号槽标记道 |
+| 列筛选(扫描、保留行号、关闭恢复) | `text_ops::filter_file` + `app.rs` 的 `start_filter`/`clear_filter`/`load_filtered_window` + `views/find_bar.rs` 的 Filter 行 |
+| 会话恢复/最近打开 | `src/session_state.rs` + `app.rs` 的 `session_snapshot`/`restore_session`;隐藏与托盘退出是同步保存点 |
 | 结果面板的高度与拖拽分割线 | `views/main_view.rs` 的 `body`(`v_resizable` + `resizable_panel().size/size_range`)、`results_strip` 的 `h_full`/`flex_1` |
 | 行网格的滚动条 / 横向滚动 | `views/main_view.rs` 的 `grid_area`(两条 `Scrollbar` 共用列表的 `base_handle`)、`line_grid` 里 `with_width_from_item` + `ListHorizontalSizingBehavior::Unconstrained`、`app.rs` 的 `longest_line_row` |
 | 窗口/任务栏图标 | `build.rs` + `peek.rc` + `icons/icon.ico` |
@@ -254,7 +301,9 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 - **替换只有「全部替换」**(`replace_text` 固定 `replace_all = true`),所以替换行里同样没有范围选择;`use_regex` 与「区分大小写」都真正生效.
 - **替换是逐行匹配的**:`perform_streaming_replace` 用 `reader.lines()`,正则**不能跨行**(与搜索的命中单位一致).替换串在正则模式下支持 `$1` / `${name}` 引用分组,字面模式不动 `$`.正则写错时错误从 `InvalidInput` 冒到状态栏「替换失败: …」.计数是"被改动的行数",不是命中次数.
 - **单击行号=选中整行,Ctrl+C 复制这一行**;单击正文是清空选区,正文里的整行复制用三击或从左拖到右.行号与"当前命中"的实心块是两套含义(前者 35% 洗色,后者实心),别把它们的底色对调.
-- 横向滚动会带着行号列一起左移(`uniform_list` 只有一个滚动面,行号是行的一部分).要固定行号列得拆成两条列表共用一个滚动句柄,尚未做.
+- 横向滚动会带着行号列一起左移(文本模式;`uniform_list` 只有一个滚动面,行号是行的一部分).**表格模式已用冻结的行号覆盖层解决**,文本模式仍会左移.
+- **筛选是列条件的 AND**,只支持 `列名:值` / `列名=值` / `-列名:值`;没有布尔表达式,不跨行.结果上限 200 万行,UTF-16 暂不支持.引号内换行仍按物理行处理(按记录解析未做).
+- **会话文件**在 `%APPDATA%\peek\session`,只恢复"上次活动的标签"的位置/书签/视图模式;其它标签重新打开时从顶部开始.测试下(`cfg!(test)`)不读写该文件.
 - `docs/` 下两份迁移方案描述的是已删除的旧栈,不能当作现状依据.
 
 ---
@@ -262,10 +311,13 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 ## 13. 改完之后的验证清单
 
 ```bash
-cargo test -p peek            # 40 项,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
+cargo test -p peek            # 88 项,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
 cargo check -p peek --bins    # 只有一个来自 Windows 增量锁文件的环境噪音警告,不应有别的
 cargo run -p peek -- <一个 20 行内的文件>   # 短文件路径:CPU 应立刻归零
 cargo run -p peek -- <一个 GB 级文件>       # 滚到末尾、跳行、搜索、替换
+cargo run -p peek -- <一个 .csv>            # 表头/列宽、点表头看统计、框选 Ctrl+C 贴表格、Alt+M 书签、Ctrl+L 筛选;
+                                            # 再纵向滚几格(序号必须贴着内容)、拖横向条(表头必须跟着列左移)
+cargo run -p peek                          # 关窗再启动:应恢复上次的文件、位置、书签与视图
 ```
 
 改动若触及 §5 的不变量或 §6 的契约,**先**补一个会失败的测试,再改实现.

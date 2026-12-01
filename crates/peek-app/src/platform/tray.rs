@@ -10,6 +10,8 @@ use gpui_kit::*;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
+use crate::app::PeekApp;
+
 pub struct Tray {
   _icon: TrayIcon,
   show_id: String,
@@ -83,6 +85,7 @@ pub fn tray_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
 /// Returns a receiver task handle; dropping it stops the polling.
 pub fn spawn_menu_poll(
   window: AnyWindowHandle,
+  view: Entity<PeekApp>,
   tray: Tray,
   cx: &mut App,
 ) -> Task<()> {
@@ -97,7 +100,12 @@ pub fn spawn_menu_poll(
       let events: Vec<MenuEvent> = menu_events.try_iter().collect();
       for event in events {
         if event.id.0 == quit_id {
-          cx.update(|cx| cx.quit());
+          // Remember the workspace before the process goes away; this is the
+          // only quit path, so it is the last reliable save.
+          let _ = cx.update(|cx| {
+            let _ = view.update(cx, |app, _| app.save_session_now());
+            cx.quit();
+          });
           return;
         }
         if event.id.0 == show_id {

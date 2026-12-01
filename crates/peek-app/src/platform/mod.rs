@@ -14,8 +14,12 @@ use crate::app::PeekApp;
 pub fn boot(handle: AnyWindowHandle, view: Entity<PeekApp>, cx: &mut App) {
   // Closing to the tray: return `false` from the should-close hook to keep the
   // window alive, and hide it through Win32 because GPUI has no `hide()`.
+  let view_for_close = view.clone();
   let _ = handle.update(cx, |_, window, cx| {
-    window.on_window_should_close(cx, |window, cx| {
+    window.on_window_should_close(cx, move |window, cx| {
+      // Hiding is the last moment the app is guaranteed a frame; remember the
+      // workspace before the window goes away.
+      let _ = view_for_close.update(cx, |app, _| app.save_session_now());
       window::hide_window(window);
       window.push_notification(
         Notification::info("Peek 仍在后台运行，可从托盘图标恢复"),
@@ -30,7 +34,7 @@ pub fn boot(handle: AnyWindowHandle, view: Entity<PeekApp>, cx: &mut App) {
   // above hides it, so log and carry on rather than panic.
   match tray::Tray::new(tray::tray_icon_rgba()) {
     Ok(tray) => {
-      tray::spawn_menu_poll(handle, tray, cx).detach();
+      tray::spawn_menu_poll(handle, view.clone(), tray, cx).detach();
     }
     Err(e) => {
       log::error!("tray icon unavailable: {e}");

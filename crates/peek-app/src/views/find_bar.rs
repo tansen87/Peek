@@ -62,6 +62,7 @@ impl PeekApp {
         // the hits", so they must not reach the field as caret motion.
         if (key == "up" || key == "down")
           && this.panel != Panel::Goto
+          && this.panel != Panel::Filter
           && !event.keystroke.modifiers.modified()
         {
           cx.stop_propagation();
@@ -103,6 +104,47 @@ impl PeekApp {
         )
         .child(self.close_button(cx))
         .into_any_element(),
+
+      Panel::Filter => {
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
+        let status: SharedString = if self.filter_scanning {
+          "筛选中…".into()
+        } else if let Some(filter) = &self.filter {
+          format!("显示 {} / {} 行", filter.lines.len(), filter.total).into()
+        } else {
+          SharedString::default()
+        };
+
+        h_flex()
+          .h(px(BAR_HEIGHT))
+          .px_3()
+          .gap_2()
+          .items_center()
+          // The width of the find row's mode button, so the fields line up.
+          .child(div().w(px(24.)))
+          .child(
+            div()
+              .id("filter-field")
+              .test_support()
+              .w(px(FIELD_WIDTH))
+              .child(Input::new(&self.filter_query).small().w_full()),
+          )
+          .child(
+            Label::new(status)
+              .text_xs()
+              .font_family(mono.clone())
+              .text_color(muted),
+          )
+          .child(
+            Label::new("列名:值 · 列名=值 · -列名:值")
+              .text_xs()
+              .text_color(muted.opacity(0.8)),
+          )
+          .child(div().flex_1())
+          .child(self.close_button(cx))
+          .into_any_element()
+      }
 
       _ => {
         let total = self.total_matches;

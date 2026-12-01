@@ -13,7 +13,10 @@
 
 use gpui_kit::*;
 
-use peek::{CloseTab, Find, GotoLine, OpenFile, PeekApp, Replace, ToggleTheme};
+use peek::{
+  CloseTab, Filter, Find, GotoLine, NextBookmark, OpenFile, PeekApp, PrevBookmark, Replace,
+  ToggleBookmark, ToggleTheme, ToggleViewMode,
+};
 
 fn main() {
   env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
@@ -38,10 +41,17 @@ fn main() {
         KeyBinding::new("ctrl-f", Find, None),
         KeyBinding::new("ctrl-h", Replace, None),
         KeyBinding::new("ctrl-g", GotoLine, None),
+        KeyBinding::new("ctrl-l", Filter, None),
         KeyBinding::new("ctrl-w", CloseTab, None),
         KeyBinding::new("ctrl-t", ToggleTheme, None),
         KeyBinding::new("ctrl-f4", CloseTab, None),
         KeyBinding::new("escape", CloseTab, None),
+        // Table-only actions. They are bound globally, so they can fire while
+        // the caret sits in a find field; the handlers check for a table first.
+        KeyBinding::new("ctrl-shift-t", ToggleViewMode, None),
+        KeyBinding::new("alt-m", ToggleBookmark, None),
+        KeyBinding::new("f2", NextBookmark, None),
+        KeyBinding::new("shift-f2", PrevBookmark, None),
       ]);
 
       let bounds = Bounds::centered(None, size(px(960.), px(680.)), cx);
@@ -72,6 +82,11 @@ fn main() {
         if let Some(path) = peek::platform::take_pending_path(&view, cx) {
           let _ = handle.update(cx, |_, window, cx| {
             view.update(cx, |app, cx| app.open_path(path, window, cx));
+          });
+        } else {
+          // No command-line file: put back the workspace from last time.
+          let _ = handle.update(cx, |_, window, cx| {
+            view.update(cx, |app, cx| app.restore_session(window, cx));
           });
         }
       });

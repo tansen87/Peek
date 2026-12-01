@@ -19,8 +19,10 @@ use gpui_kit::*;
 
 pub mod actions;
 pub mod app;
+pub mod csv;
 pub mod platform;
 pub mod session;
+pub mod session_state;
 pub mod text_ops;
 pub mod theme;
 pub mod views;
@@ -29,7 +31,19 @@ pub use app::PeekApp;
 
 actions!(
   peek,
-  [OpenFile, Find, Replace, GotoLine, CloseTab, ToggleTheme]
+  [
+    OpenFile,
+    Find,
+    Replace,
+    GotoLine,
+    CloseTab,
+    ToggleTheme,
+    ToggleViewMode,
+    ToggleBookmark,
+    NextBookmark,
+    PrevBookmark,
+    Filter
+  ]
 );
 
 impl Focusable for PeekApp {
