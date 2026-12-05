@@ -26,6 +26,7 @@ pub mod session;
 pub mod session_state;
 pub mod text_ops;
 pub mod theme;
+pub mod update;
 pub mod views;
 
 pub use app::PeekApp;

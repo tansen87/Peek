@@ -21,8 +21,13 @@ anyhow = { workspace = true }
 encoding_rs = { workspace = true }
 encoding_rs_io = "0.1.7"
 log = "0.4"
+minisign-verify = { workspace = true }
 png = "0.17"
 regex = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ureq = { workspace = true }
 env_logger = "0.11"
 large-text-core = { path = "../large-text-core" }
 

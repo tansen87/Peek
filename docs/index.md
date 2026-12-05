@@ -64,6 +64,7 @@ crates/peek-app/            GPUI 应用(包名 peek,edition 2024)
   src/app.rs                  PeekApp 全部状态 + 开文件/取窗/标签/标题 + 表格状态
   src/csv.rs                  CSV 列模型:分隔符识别、RFC 4180 切分、列宽/数字列采样、筛选条件解析
   src/session_state.rs        工作区快照(打开的标签/编码/位置/书签/视图)与最近列表,逐行 key=value
+  src/update.rs               更新引擎:latest.json、版本比较、流式下载、minisign 验签、安装器交接
   src/actions.rs              面板开关、搜索、跳转、换编码、替换 + Matcher
   src/session.rs              FileSession/SessionStore、行边界、流式替换、格式化
   src/text_ops.rs             原 8 个 tauri command 的纯函数版 + resolve_path
@@ -80,6 +81,8 @@ crates/peek-app/            GPUI 应用(包名 peek,edition 2024)
   build.rs                    把 peek.rc 编成资源:窗口/任务栏图标
   peek.rc                     `1 ICON "icons/icon.ico"`-id 必须是 1
   icons/                      托盘与打包图标;tray.rs 用 include_bytes!("../../icons/32x32.png")
+installer/peek.nsi            NSIS 每用户安装包(%LOCALAPPDATA%\Programs\Peek,无 UAC)
+.github/workflows/release.yml v* tag:测试 → release 构建 → NSIS → minisign 签名 → latest.json → Release
 ```
 
 **两套图标,别混.**
@@ -121,8 +124,9 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 | `sessions` | `SessionStore`,按 `PathBuf` 缓存 mmap 与行索引;换编码/替换后必须 `reopen` |
 | `scroll` | `UniformListScrollHandle`(列表自绘滚动) |
 | `panel` | `Panel::{None, Find, Replace, Goto, Encoding}`,取代旧版的 5 个布尔 |
-| `title_menu` | 标题栏里开着的下拉(`TitleMenu::{Table, Encoding}`),同一时刻只有一个 |
-| `title_anchors` | 两个下拉触发器在 prepaint 里量到的窗口坐标;弹层靠它挂在自己触发器下面 |
+| `title_menu` | 标题栏里开着的下拉/面板(`TitleMenu::{Table, Encoding, Update}`),同一时刻只有一个 |
+| `title_anchors` | 三个触发器(表格/编码/更新)在 prepaint 里量到的窗口坐标;弹层靠它挂在自己触发器下面 |
+| `update` | `UpdateState`:更新阶段(`UpdatePhase`)、上次检查/失败时间、取消标志、自动检查是否已启动 |
 | `view_mode` | `Text` / `Table`。`.csv`/`.tsv` 打开即 `Table`;工具栏「表格 / 文本」可切回原文 |
 | `bottom_tab`, `bottom_open` | 底部面板的当前标签(匹配/书签)与开关;两者共用同一个分割高度 |
 | `TabState.csv` | 列模型:分隔符、是否表头、列名/列宽/数字列、选区。`None` = 纯文本 |
@@ -316,7 +320,8 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 ## 12. 已知缺口(别当成 bug 去"修")
 
 - 仅 Windows 实测.Linux 要起托盘需给 `tray-icon` 加 `ksni` 或 `libappindicator` feature;macOS 完全未验证.
-- 没有安装器/打包链路(旧 `tauri.conf.json` 里的文件关联、MSI 都随 Tauri 删了).
+- **自动更新只认 `windows-x86_64`**:`update.rs::current_target` 对其它平台返回 `unsupported`,清单里缺该平台时面板报"没有发布 Windows 安装包",不是"已是最新".
+- 更新安装器是 NSIS 向导(不静默),点"安装并退出"后应用先落盘工作区再退出;安装失败时只能手动重跑 `%LOCALAPPDATA%\Peek\updates` 里的安装包(下次启动会清空该目录).
 - 主题选择、最近打开列表**不持久化**;每次启动固定浅色(`main.rs` 里 `install(cx, ThemeMode::Light)`),`Ctrl+T` 可切到深色但重启会回到浅色.
 - 全局快捷键未重新实现(旧 Tauri 插件装了但前端从未注册,等于零成本丢弃).
 - 「关标签页」没有键盘路径(§7 的 `CloseTab` 命名坑).
@@ -335,13 +340,15 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 ## 13. 改完之后的验证清单
 
 ```bash
-cargo test -p peek            # 89 项,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
+cargo test -p peek            # 101 项,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
 cargo check -p peek --bins    # 只有一个来自 Windows 增量锁文件的环境噪音警告,不应有别的
 cargo run -p peek -- <一个 20 行内的文件>   # 短文件路径:CPU 应立刻归零
 cargo run -p peek -- <一个 GB 级文件>       # 滚到末尾、跳行、搜索、替换
 cargo run -p peek -- <一个 .csv>            # 表头/列宽、框选 Ctrl+C 贴表格、Alt+M 书签、Ctrl+L 筛选;
                                             # 再纵向滚几格(序号必须贴着内容)、拖横向条(表头必须跟着列左移)
 cargo run -p peek                          # 关窗再启动:应恢复上次的文件、位置、书签与视图
+# 更新链路(需要能访问 GitHub):点标题栏的刷新图标 → 检查/下载/安装;
+# 离线时应显示"检查更新失败"而不是卡在"正在检查".
 ```
 
 改动若触及 §5 的不变量或 §6 的契约,**先**补一个会失败的测试,再改实现.

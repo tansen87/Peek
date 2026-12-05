@@ -15,8 +15,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode, ScrollableElement as _};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::assets::IconName as UiIcon;
 use gpui_kit::component::Icon;
 use gpui_kit::StatefulInteractiveElement as _;
@@ -24,7 +26,7 @@ use gpui_kit::base::SelectableText;
 use gpui_kit::base::input::Copy as CopyText;
 use gpui_kit::*;
 
-use crate::app::{Panel, PeekApp, TitleMenu, ViewMode};
+use crate::app::{Panel, PeekApp, TitleMenu, UpdatePhase, ViewMode};
 use crate::theme;
 
 /// One row, in pixels. Every height in the grid derives from it, so the gutter
@@ -45,6 +47,9 @@ const RESULTS_HEADER: f32 = 28.0;
 /// whole top of the frame: tall enough for a 24px control with air around it,
 /// and the same 36px Windows uses for its caption buttons.
 pub const TITLE_BAR_HEIGHT: f32 = 36.0;
+/// Width of the update popup. Wide enough for a release note line without
+/// turning into a dialog.
+const UPDATE_PANEL_WIDTH: f32 = 320.0;
 /// How tall the strip is when it first appears.
 fn results_default_height() -> Pixels {
   px(RESULTS_HEADER + RESULT_ROWS as f32 * ROW_HEIGHT)
@@ -177,6 +182,46 @@ fn menu_row(
     .into_any_element()
 }
 
+/// A quiet line of explanation inside the update card.
+fn muted_line(text: impl Into<SharedString>, color: Hsla) -> AnyElement {
+  div()
+    .text_size(px(11.))
+    .text_color(color)
+    .child(text.into())
+    .into_any_element()
+}
+
+/// One icon + one sentence, for "up to date" / "downloaded".
+fn update_status_line(icon: UiIcon, label: &str, color: Hsla) -> AnyElement {
+  h_flex()
+    .items_center()
+    .gap(px(6.))
+    .child(Icon::new(icon).size(px(14.)).text_color(color))
+    .child(
+      div()
+        .text_size(px(12.))
+        .text_color(color)
+        .child(SharedString::from(label)),
+    )
+    .into_any_element()
+}
+
+fn download_percent(got: u64, total: Option<u64>) -> u32 {
+  match total {
+    Some(total) if total > 0 => ((got.min(total) as f64 / total as f64) * 100.0).round() as u32,
+    _ => 0,
+  }
+}
+
+fn human_bytes(bytes: u64) -> String {
+  const MB: f64 = 1024.0 * 1024.0;
+  if bytes as f64 >= MB {
+    format!("{:.1} MB", bytes as f64 / MB)
+  } else {
+    format!("{:.0} KB", bytes as f64 / 1024.0)
+  }
+}
+
 impl PeekApp {
   pub fn main_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
     // Shortcuts arrive with only `&mut App`, so they leave a request behind and
@@ -297,7 +342,7 @@ impl PeekApp {
         )
       })
       .when_some(self.title_menu, |this, menu| {
-        this.child(self.title_popup(menu, cx))
+        this.child(self.title_popup(menu, window, cx))
       })
       .into_any_element()
   }
@@ -475,6 +520,7 @@ impl PeekApp {
       .gap(px(6.))
       .px_1p5()
       .child(encoding_select)
+      .child(self.update_button(cx))
       .child(
         Button::new("theme")
           .ghost()
@@ -613,17 +659,358 @@ impl PeekApp {
   }
 
   /// The open dropdown, hanging under the trigger it belongs to.
-  fn title_popup(&mut self, menu: TitleMenu, cx: &mut Context<Self>) -> AnyElement {
+  fn title_popup(
+    &mut self,
+    menu: TitleMenu,
+    window: &mut Window,
+    cx: &mut Context<Self>,
+  ) -> AnyElement {
     let anchor = self.title_anchors[menu.index()]
       .map(|bounds| bounds.origin.x)
       .unwrap_or(px(8.));
+    // The update surface is wider than a menu and its trigger sits near the
+    // right edge, so it is clamped to the window instead of hanging off it.
+    let left = match menu {
+      TitleMenu::Update => {
+        let width = px(UPDATE_PANEL_WIDTH);
+        let limit = (window.bounds().size.width - width - px(8.)).max(px(8.));
+        anchor.min(limit).max(px(8.))
+      }
+      _ => anchor,
+    };
     div()
       .id("title-popup")
       .test_support()
       .absolute()
-      .left(anchor)
+      .left(left)
       .top(px(TITLE_BAR_HEIGHT + 2.))
-      .child(self.title_menu_body(menu, cx))
+      .child(match menu {
+        TitleMenu::Update => self.update_panel_body(cx),
+        _ => self.title_menu_body(menu, cx),
+      })
+      .into_any_element()
+  }
+
+  /// The title bar's update entry: one icon that says what the updater is
+  /// doing, with a dot while a release is waiting.
+  fn update_button(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    let accent = cx.theme().warning;
+    let muted = cx.theme().muted_foreground;
+    let (icon, tooltip) = match self.update.phase {
+      UpdatePhase::Idle => (UiIcon::RefreshCw, SharedString::from("检查更新")),
+      UpdatePhase::Checking => (UiIcon::LoaderCircle, SharedString::from("正在检查更新…")),
+      UpdatePhase::UpToDate => (UiIcon::CircleCheck, SharedString::from("已是最新版本")),
+      UpdatePhase::Available(ref info) => (
+        UiIcon::RefreshCw,
+        SharedString::from(format!("发现新版本 v{}", info.version)),
+      ),
+      UpdatePhase::Downloading { got, total, .. } => (
+        UiIcon::LoaderCircle,
+        SharedString::from(format!(
+          "正在下载更新 {}%",
+          download_percent(got, total)
+        )),
+      ),
+      UpdatePhase::Ready { ref info, .. } => (
+        UiIcon::CircleCheck,
+        SharedString::from(format!("v{} 已下载，等待安装", info.version)),
+      ),
+      UpdatePhase::Failed(_) => (
+        UiIcon::RefreshCw,
+        SharedString::from("更新检查失败，点击查看"),
+      ),
+    };
+    let badge = matches!(
+      self.update.phase,
+      UpdatePhase::Available(_) | UpdatePhase::Ready { .. }
+    );
+    let icon_color = if badge { accent } else { muted };
+    let weak = cx.entity().downgrade();
+
+    div()
+      .id("update")
+      .test_support()
+      .relative()
+      .flex_shrink_0()
+      // Remember where the trigger sits, so the card hangs under it. The write
+      // is skipped unless the box moved, which keeps it from re-entering the
+      // frame loop. It is painted before the button, so the click still lands
+      // on the button itself.
+      .child(
+        canvas(
+          move |bounds, _, cx| {
+            let Some(app) = weak.upgrade() else { return };
+            let moved = app.read(cx).title_anchors[TitleMenu::Update.index()] != Some(bounds);
+            if moved {
+              app.update(cx, |app, cx| {
+                app.title_anchors[TitleMenu::Update.index()] = Some(bounds);
+                cx.notify();
+              });
+            }
+          },
+          |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0(),
+      )
+      .child(
+        Button::new("update-button")
+          .ghost()
+          .small()
+          .icon(Icon::new(icon).text_color(icon_color))
+          .tooltip(tooltip)
+          .on_click(cx.listener(|this, _, window, cx| this.toggle_update_panel(window, cx))),
+      )
+      .when(badge, |this| {
+        this.child(
+          div()
+            .absolute()
+            .top(px(2.))
+            .right(px(2.))
+            .size(px(6.))
+            .rounded_full()
+            .bg(accent),
+        )
+      })
+      .into_any_element()
+  }
+
+  /// The body of the update popup: one card, one action per phase.
+  fn update_panel_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    let bg = cx.theme().popover;
+    let border = cx.theme().border;
+    let hairline = theme::hairline(cx);
+    let muted = cx.theme().muted_foreground;
+    let text = cx.theme().foreground;
+    let accent = cx.theme().warning;
+    let danger = cx.theme().danger;
+
+    let phase = self.update.phase.clone();
+    let mut rows: Vec<AnyElement> = vec![
+      h_flex()
+        .items_center()
+        .gap(px(6.))
+        .child(div().text_size(px(12.)).text_color(text).child("软件更新"))
+        .child(
+          div()
+            .ml_auto()
+            .text_size(px(10.5))
+            .text_color(muted)
+            .child(SharedString::from(format!(
+              "当前 v{}",
+              crate::update::running_version()
+            ))),
+        )
+        .into_any_element(),
+    ];
+
+    match phase {
+      UpdatePhase::Idle => {
+        rows.push(muted_line("点“检查更新”获取最新版本", muted));
+        rows.push(self.update_check_button("检查更新", cx));
+      }
+      UpdatePhase::Checking => {
+        rows.push(
+          h_flex()
+            .items_center()
+            .gap(px(8.))
+            .child(Spinner::new().small().color(accent))
+            .child(muted_line("正在检查更新…", muted))
+            .into_any_element(),
+        );
+      }
+      UpdatePhase::UpToDate => {
+        rows.push(update_status_line(
+          UiIcon::CircleCheck,
+          "已是最新版本",
+          muted,
+        ));
+        rows.push(self.update_check_button("再次检查", cx));
+      }
+      UpdatePhase::Available(info) => {
+        rows.push(
+          h_flex()
+            .items_center()
+            .gap(px(6.))
+            .child(Icon::new(UiIcon::RefreshCw).size(px(14.)).text_color(accent))
+            .child(
+              div()
+                .text_size(px(12.))
+                .text_color(text)
+                .child(SharedString::from(format!("发现新版本 v{}", info.version))),
+            )
+            .into_any_element(),
+        );
+        if !info.notes.trim().is_empty() {
+          rows.push(
+            div()
+              .max_h(px(72.))
+              .overflow_hidden()
+              .text_size(px(11.))
+              .text_color(muted)
+              .child(SharedString::from(info.notes.clone()))
+              .into_any_element(),
+          );
+        }
+        rows.push(
+          h_flex()
+            .gap(px(8.))
+            .pt(px(2.))
+            .child(
+              Button::new("update-download")
+                .primary()
+                .small()
+                .label("下载更新")
+                .on_click(cx.listener(|this, _, _, cx| this.download_update(cx))),
+            )
+            .child(
+              Button::new("update-later")
+                .ghost()
+                .small()
+                .label("稍后")
+                .on_click(cx.listener(|this, _, window, cx| this.close_title_menu(window, cx))),
+            )
+            .into_any_element(),
+        );
+      }
+      UpdatePhase::Downloading {
+        info,
+        got,
+        total,
+      } => {
+        let percent = download_percent(got, total);
+        let title = if self.update.cancelling {
+          format!("正在取消 v{}…", info.version)
+        } else {
+          format!("正在下载 v{}", info.version)
+        };
+        rows.push(muted_line(title, muted));
+        rows.push(
+          Progress::new("update-progress")
+            .small()
+            .value(percent as f32)
+            .loading(total.is_none())
+            .into_any_element(),
+        );
+        rows.push(
+          h_flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+              div()
+                .text_size(px(10.5))
+                .text_color(muted)
+                .child(SharedString::from(match total {
+                  Some(total) => format!("{} / {}", human_bytes(got), human_bytes(total)),
+                  None => format!("{} 已下载", human_bytes(got)),
+                })),
+            )
+            .child(
+              div()
+                .ml_auto()
+                .child(
+                  Button::new("update-cancel")
+                    .ghost()
+                    .small()
+                    .label(if self.update.cancelling {
+                      "正在取消…"
+                    } else {
+                      "取消"
+                    })
+                    .disabled(self.update.cancelling)
+                    .on_click(
+                      cx.listener(|this, _, _, cx| this.cancel_update_download(cx)),
+                    ),
+                ),
+            )
+            .into_any_element(),
+        );
+      }
+      UpdatePhase::Ready { info, bytes, .. } => {
+        rows.push(update_status_line(
+          UiIcon::CircleCheck,
+          &format!("v{} 已下载（{}）", info.version, human_bytes(bytes)),
+          text,
+        ));
+        rows.push(muted_line(
+          "安装时 Peek 会退出，安装器会覆盖当前版本。",
+          muted,
+        ));
+        rows.push(
+          h_flex()
+            .gap(px(8.))
+            .pt(px(2.))
+            .child(
+              Button::new("update-install")
+                .primary()
+                .small()
+                .label("安装并退出")
+                .on_click(cx.listener(|this, _, _, cx| {
+                  this.install_update(cx);
+                })),
+            )
+            .child(
+              Button::new("update-later")
+                .ghost()
+                .small()
+                .label("稍后")
+                .on_click(cx.listener(|this, _, window, cx| this.close_title_menu(window, cx))),
+            )
+            .into_any_element(),
+        );
+      }
+      UpdatePhase::Failed(message) => {
+        rows.push(
+          h_flex()
+            .items_start()
+            .gap(px(6.))
+            .child(Icon::new(UiIcon::CircleAlert).size(px(14.)).text_color(danger))
+            .child(
+              div()
+                .flex_1()
+                .min_w_0()
+                .max_h(px(96.))
+                .overflow_hidden()
+                .text_size(px(11.))
+                .text_color(muted)
+                .child(SharedString::from(message)),
+            )
+            .into_any_element(),
+        );
+        rows.push(self.update_check_button("重试", cx));
+      }
+    }
+
+    rows.push(div().h(px(1.)).bg(hairline).into_any_element());
+    rows.push(
+      div()
+        .text_size(px(10.))
+        .text_color(muted)
+        .child("更新源：github.com/tansen87/Peek")
+        .into_any_element(),
+    );
+
+    v_flex()
+      .id("update-panel")
+      .test_support()
+      .w(px(UPDATE_PANEL_WIDTH))
+      .gap(px(8.))
+      .p(px(12.))
+      .bg(bg)
+      .border_1()
+      .border_color(border)
+      .rounded(px(6.))
+      .shadow_lg()
+      .children(rows)
+      .into_any_element()
+  }
+
+  fn update_check_button(&mut self, label: &'static str, cx: &mut Context<Self>) -> AnyElement {
+    Button::new("update-check")
+      .primary()
+      .small()
+      .label(label)
+      .on_click(cx.listener(|this, _, _, cx| this.check_updates(cx)))
       .into_any_element()
   }
 
@@ -705,6 +1092,9 @@ impl PeekApp {
           }),
         ));
       }
+      // The update surface is a card, not a menu list; `title_popup` routes it
+      // to `update_panel_body`.
+      TitleMenu::Update => {}
     }
 
     v_flex()

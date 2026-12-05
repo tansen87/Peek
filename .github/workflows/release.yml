@@ -1,0 +1,128 @@
+name: Release
+
+# Windows-only for now (AGENTS §1). A `v*` tag is the release switch; the
+# workflow derives the version from the tag, refuses to build when
+# crates/peek-app/Cargo.toml disagrees, then tests, builds, installs the NSIS
+# package, signs it with the release key, writes latest.json and publishes a
+# GitHub Release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without the leading v (for example 0.2.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        shell: pwsh
+        run: |
+          $version = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.version }}"
+          } else {
+            $env:GITHUB_REF_NAME -replace '^v', ''
+          }
+          if (-not $version) { throw "A release version is required" }
+
+          $cargoVersion = (Select-String -Path "crates\peek-app\Cargo.toml" `
+            -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          if ($cargoVersion -ne $version) {
+            throw "crates/peek-app/Cargo.toml is $cargoVersion but the tag says $version; bump the version before tagging."
+          }
+
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # The suite includes real-window GPUI tests; it must pass before anything
+      # is signed, otherwise a broken build would reach users as an "update".
+      - name: Test
+        run: cargo test -p peek --locked
+
+      - name: Build the app
+        run: cargo build -p peek --release --locked
+
+      - name: Install NSIS
+        run: choco install nsis -y --no-progress
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" "/DVERSION=$env:VERSION" "installer\peek.nsi"
+
+      - name: Sign and verify the installer
+        shell: pwsh
+        env:
+          PEEK_MINISIGN_KEY: ${{ secrets.PEEK_MINISIGN_KEY }}
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "minisign.zip"
+          Invoke-WebRequest `
+            -Uri "https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-win64.zip" `
+            -OutFile $archive
+          $tools = Join-Path $env:RUNNER_TEMP "minisign"
+          Expand-Archive $archive -DestinationPath $tools -Force
+          # The zip ships both aarch64 and x64 builds; pick the one this runner can execute.
+          $minisign = Get-ChildItem $tools -Recurse -Filter minisign.exe |
+            Where-Object { $_.FullName -notmatch 'aarch64|arm64' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $minisign) { throw "no x64 minisign binary in the archive" }
+
+          $key = Join-Path $env:RUNNER_TEMP "peek-minisign.key"
+          [IO.File]::WriteAllText($key, $env:PEEK_MINISIGN_KEY)
+
+          $installer = "installer\Peek_${env:VERSION}_x64-setup.exe"
+          # The CLI has no -W for signing; an unencrypted key takes an empty password on stdin.
+          "" | & $minisign -S -s $key -m $installer -x "$installer.minisig"
+          if ($LASTEXITCODE -ne 0) { throw "minisign failed to sign the installer" }
+
+          # Fail the release if the artifact does not verify against the key the app ships with.
+          $update_rs = "crates\peek-app\src\update.rs"
+          $match = Select-String -Path $update_rs -Pattern 'pub const UPDATE_PUBKEY: &str = "([^"]+)"'
+          if (-not $match) { throw "UPDATE_PUBKEY not found in $update_rs" }
+          $pubkey = $match.Matches[0].Groups[1].Value
+          & $minisign -Vm $installer -x "$installer.minisig" -P $pubkey
+          if ($LASTEXITCODE -ne 0) { throw "the installer does not verify against UPDATE_PUBKEY" }
+
+      - name: Write latest.json
+        shell: pwsh
+        run: |
+          $installer = "installer\Peek_${env:VERSION}_x64-setup.exe"
+          $manifest = @{
+            version = $env:VERSION
+            notes = (git log -1 --pretty=%s)
+            pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = @{
+              "windows-x86_64" = @{
+                url = "https://github.com/tansen87/Peek/releases/download/v${env:VERSION}/Peek_${env:VERSION}_x64-setup.exe"
+                signature = (Get-Content "$installer.minisig" -Raw)
+              }
+            }
+          } | ConvertTo-Json -Depth 6
+          [IO.File]::WriteAllText(
+            "latest.json",
+            $manifest,
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+
+      - name: Publish the GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "v$env:VERSION" `
+            "installer\Peek_${env:VERSION}_x64-setup.exe" `
+            "installer\Peek_${env:VERSION}_x64-setup.exe.minisig" `
+            "latest.json" `
+            --repo "tansen87/Peek" `
+            --title "Peek $env:VERSION" `
+            --generate-notes

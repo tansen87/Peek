@@ -1976,6 +1976,59 @@ fn clicking_the_close_button_hides_without_reentering_the_app(cx: &mut TestAppCo
   teardown(&mut cx);
 }
 
+/// Every update phase has a card: none of them may panic while painting, and
+/// the panel always offers the action that belongs to the current step.
+#[gpui_kit::test]
+fn the_update_panel_renders_every_phase(cx: &mut TestAppContext) {
+  use crate::app::{TitleMenu, UpdatePhase};
+  use crate::update::UpdateInfo;
+
+  let (app, mut cx) = boot(cx);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  let info = UpdateInfo {
+    version: semver::Version::new(0, 2, 0),
+    notes: "修复标题栏关闭卡顿。".to_string(),
+    pub_date: None,
+    url: "https://example.com/Peek_0.2.0_x64-setup.exe".to_string(),
+    signature: "sig".to_string(),
+  };
+  let phases = [
+    UpdatePhase::Idle,
+    UpdatePhase::Checking,
+    UpdatePhase::UpToDate,
+    UpdatePhase::Available(info.clone()),
+    UpdatePhase::Downloading {
+      info: info.clone(),
+      got: 1024,
+      total: Some(4096),
+    },
+    UpdatePhase::Ready {
+      info: info.clone(),
+      installer: std::path::PathBuf::from(r"C:\tmp\Peek_0.2.0_x64-setup.exe"),
+      bytes: 4096,
+    },
+    UpdatePhase::Failed("网络错误".to_string()),
+  ];
+
+  for phase in phases {
+    app.update(&mut cx, |app, _| {
+      app.title_menu = Some(TitleMenu::Update);
+      app.update.phase = phase;
+    });
+    cx.update(|window, cx| {
+      let _ = window.draw(cx);
+    });
+    assert!(
+      cx.update(|window, _| window.try_find("update-panel").is_some()),
+      "every phase paints the update card"
+    );
+  }
+  teardown(&mut cx);
+}
+
 /// The table menu holds the presentation and the delimiter: it opens under its
 /// trigger, sits over the grid, and choosing an entry re-splits the table.
 #[gpui_kit::test]

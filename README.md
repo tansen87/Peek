@@ -39,6 +39,14 @@ Peek 是一款高效的大文件文本查看器,基于 Rust + GPUI 构建,支持
 - **系统托盘**: 可最小化到系统托盘,方便快速访问
 - **流畅滚动**: 即使大文件也能保持流畅的滚动体验
 
+## 安装与更新
+
+Windows x64 从 [Releases](https://github.com/tansen87/Peek/releases/latest) 下载 `Peek_<版本>_x64-setup.exe` 安装。
+每用户安装到 `%LOCALAPPDATA%\Programs\Peek`,不需要管理员权限。
+
+应用启动 30 秒后会静默检查一次更新,此后每天一次;也可以点标题栏的刷新图标手动检查。
+发现新版本后由你决定是否下载;下载完成并通过签名校验后,点「安装并退出」会先保存当前工作区,再启动安装程序。
+
 ## 使用方法
 
 1. 启动 Peek 应用
@@ -112,5 +120,18 @@ RUST_LOG=peek=debug cargo run -p peek      # 只看本 crate
 cargo test -p peek                        # 全部,含真实窗口/键盘事件/对话框
 cargo test -p peek --lib ensure_range     # 按名字过滤单个用例
 ```
+
+### 发布
+
+先改 `crates/peek-app/Cargo.toml` 的 `version`,再推一个与它完全一致的 tag:
+
+```bash
+git tag v0.1.1
+git push origin v0.1.1
+```
+
+`.github/workflows/release.yml` 会跑测试、构建 release、用 NSIS 打安装包、minisign 签名,并发布
+`Peek_<版本>_x64-setup.exe`、`.minisig` 与 `latest.json`。仓库 secret 需要 `PEEK_MINISIGN_KEY`
+(本机 `%USERPROFILE%\.peek\release\peek-minisign.key` 的内容,切勿提交)。
 
 视图测试用 `visual_test_context`:`settle()` 给后台读取线程真实时间,`drain()` 是有上限的 tick 循环(出现"每帧重算"的 livelock 会断言失败,不会挂死)。不要用 `run_until_parked()` —— 本应用有持续重绘,它可能永不返回。

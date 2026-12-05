@@ -44,6 +44,10 @@ pub fn boot(handle: AnyWindowHandle, view: Entity<PeekApp>, cx: &mut App) {
   // edges; ask DWM to drop it before the first frame.
   let _ = handle.update(cx, |_, window, _| window::remove_os_border(window));
 
+  // Automatic update check: one loop per process, 30 s after this point, then
+  // once a day. The panel's manual entry shares the same state.
+  let _ = view.update(cx, |app, cx| app.start_auto_update_loop(cx));
+
   // Start with focus on the view so the very first keystroke has an owner.
   let focus_handle = view.read(cx).focus_handle.clone();
   let _ = handle.update(cx, |_, window, cx| {

@@ -4,7 +4,7 @@
 
 本文件只写两件事:不知道就会出事 / 会白跑一遍的硬约束,以及"想改 X 该读哪"。冲突时以 `docs/index.md` 为准——它是权威上下文,本文件是它的门禁摘要。
 
-> 最后校验:2026-12-02。`cargo test -p peek` = 89 个 lib 测试 + 1 个集成测试(`crates/peek-app/tests/probe_min.rs`),约 0.5s 全绿。
+> 最后校验:2026-12-05。`cargo test -p peek` = 101 个 lib 测试 + 1 个集成测试(`crates/peek-app/tests/probe_min.rs`),约 0.5s 全绿。
 
 ---
 
@@ -17,7 +17,7 @@
 
 **没有前端。** Tauri 2 + React + Vite 已在 2026-11-29 全量删除:`src-tauri/`、`package.json`、`vite.config.ts` 都不在了,git 历史里有。不要重新引入,也不要按"前后端 + IPC + serde 边界"理解这个仓库——它没有 IPC。`docs/design/` 下两份迁移方案描述的是已删除的旧栈,只能当背景。
 
-只有 Windows 实测过。macOS / Linux 有 `#[cfg]` 分支但未验证。无 CI、无安装器。
+只有 Windows 实测过。macOS / Linux 有 `#[cfg]` 分支但未验证。Windows 有 GitHub Actions 发布链路:推 `v*` tag 触发测试、构建、NSIS 打包、minisign 签名与 GitHub Release;应用内带自动更新(`crates/peek-app/src/update.rs`)。
 
 ---
 
@@ -26,7 +26,7 @@
 ```bash
 cargo run -p peek                        # 空窗口
 cargo run -p peek -- "D:\logs\big.log"   # 顺带打开一个文件
-cargo test -p peek                       # 89 + 1 项,约 0.5s;卡住 = 又 livelock 了
+cargo test -p peek                       # 101 + 1 项,约 0.5s;卡住 = 又 livelock 了
 cargo test -p peek --lib ensure_range    # 单个用例按名字过滤
 cargo check -p peek --bins               # 只应有一条 Windows 增量锁文件的环境噪音警告
 RUST_LOG=peek=debug cargo run -p peek    # 开日志
@@ -49,11 +49,14 @@ RUST_LOG=peek=debug cargo run -p peek    # 开日志
 | `crates/peek-app/src/text_ops.rs` | 原 tauri command 的纯函数版(同步阻塞,调用方负责丢进后台) |
 | `crates/peek-app/src/session.rs` / `session_state.rs` | 文件会话/行边界/流式替换 · 工作区快照与最近列表 |
 | `crates/peek-app/src/csv.rs` | 分隔符识别、RFC 4180 切分、列宽/数字列、筛选条件解析(纯函数) |
-| `crates/peek-app/src/views/main_view.rs` | 自绘标题栏、标签条、行网格、表格模式、结果面板、状态栏(1768 行,最大的文件) |
+| `crates/peek-app/src/views/main_view.rs` | 自绘标题栏(含更新入口/面板)、标签条、行网格、表格模式、结果面板、状态栏 |
 | `crates/peek-app/src/views/find_bar.rs` / `find_panel.rs` | 查找/替换/跳转的内联条 · 只剩编码选择的对话框 |
 | `crates/peek-app/src/views/tests.rs` | 视图级测试(真实窗口、真实键位,2194 行) |
 | `crates/peek-app/src/theme.rs` | 唯一色板 + 派生 token + 主题切换 |
+| `crates/peek-app/src/update.rs` | 更新引擎:`latest.json` 解析/版本比较/下载/minisign 验签/安装器交接;不 import GPUI |
 | `crates/peek-app/build.rs` + `peek.rc` | 链接期把 `icons/icon.ico` 嵌进 exe(窗口/任务栏图标) |
+| `installer/peek.nsi` | NSIS 每用户安装包(`%LOCALAPPDATA%\Programs\Peek`) |
+| `.github/workflows/release.yml` | `v*` tag:测试 → 构建 → NSIS → 签名 → `latest.json` → Release |
 
 ---
 
@@ -70,7 +73,8 @@ RUST_LOG=peek=debug cargo run -p peek    # 开日志
 9. **持有 `&mut PeekApp` 时不要 `entity.read(cx)` 同一个 app**,会触发 GPUI double-borrow panic。面板数据用 `PanelContext` 按值传。
 10. **关窗 = 隐藏到托盘,进程不退出。** `peek.exe` 被占用时下次 `cargo run` 会在链接阶段报 `LNK1104: 无法打开文件`——先用托盘「退出」或终端 `Ctrl+C` 结束进程。
 11. **触及状态不变量或引擎契约时,先补一个会失败的测试,再改实现。**
-12. 非测试代码不 `unwrap()`(`main.rs` 开窗那处 `expect` 是唯一例外);错误用 `anyhow::Result`;加依赖前先问(现在只有 gpui-kit、tray-icon、png、encoding_rs(_io)、regex、log、env_logger、anyhow、windows/raw-window-handle)。
+12. 非测试代码不 `unwrap()`(`main.rs` 开窗那处 `expect` 是唯一例外);错误用 `anyhow::Result`;加依赖前先问(现在只有 gpui-kit、tray-icon、png、encoding_rs(_io)、regex、log、env_logger、anyhow、windows/raw-window-handle,以及更新链路的 serde/serde_json/semver/minisign-verify/ureq)。
+13. **更新公钥与清单地址是编译期常量。** `update.rs` 的 `UPDATE_PUBKEY` / `UPDATE_ENDPOINTS` 不接受设置项或环境变量:能改配置就能让应用接受任意安装包。发布私钥只放 CI secret(`PEEK_MINISIGN_KEY`),绝不进仓库。
 
 ---
 
@@ -105,13 +109,20 @@ RUST_LOG=peek=debug cargo run -p peek    # 开日志
 ## 7. 改完
 
 ```bash
-cargo test -p peek           # 89 + 1 项全绿,约 0.5s;挂住或超时就是又 livelock 了
+cargo test -p peek           # 101 + 1 项全绿,约 0.5s;挂住或超时就是又 livelock 了
 cargo check -p peek --bins   # 除 Windows 增量锁文件噪音外不应有警告
 ```
 
 动到取窗/滚动/表格时还要开真窗口看:`20 行内的短文件`(CPU 应立刻归零)、`GB 级文件`(滚到末尾、跳行、搜索、替换)、`.csv`(表头跟着列左移、序号贴着内容)、关窗再启动(会话恢复)。
 
 注释写"为什么"(英文),用户可见字符串写中文。提交信息沿用现有风格:`type(scope): english summary`(`feat(titlebar): …`、`refactor(table): …`)。
+
+### 发布(v* tag)
+
+1. 改 `crates/peek-app/Cargo.toml` 的 `version`(必须与 tag 去掉 `v` 后完全一致,CI 会拒绝不匹配);
+2. 仓库 secret 里放 `PEEK_MINISIGN_KEY`(本机 `%USERPROFILE%\.peek\release\peek-minisign.key` 的内容,勿提交);
+3. `git tag v0.1.1 && git push origin v0.1.1`,工作流产出 `Peek_<版本>_x64-setup.exe`、`.minisig` 和 `latest.json`;
+4. 应用内「检查更新」走 `https://github.com/tansen87/Peek/releases/latest/download/latest.json`。
 
 ---
 

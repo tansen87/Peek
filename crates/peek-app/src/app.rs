@@ -8,6 +8,9 @@
 //! `UniformListScrollHandle`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::searchable_list::SearchableVec;
@@ -18,6 +21,9 @@ use crate::csv;
 use crate::session::{format_size, SearchMatch, SessionStore, MAX_LINES_PER_REQUEST};
 use crate::session_state::{TabSnapshot, WorkspaceSnapshot};
 use crate::text_ops;
+use crate::update::{
+  self, DownloadOutcome, DownloadProgress, UpdateInfo, UpdateService, UpdateStatus,
+};
 
 /// One open file. `info` is the reopened truth after any replace.
 pub struct TabState {
@@ -144,15 +150,74 @@ pub enum TitleMenu {
   /// Presentation for a file with columns: 表格 / 文本 plus the delimiter.
   Table,
   Encoding,
+  /// Software update: the check/download/install surface.
+  Update,
 }
 
 impl TitleMenu {
-  /// Slot in `title_anchors`. One per trigger, because both are measured on
+  /// Slot in `title_anchors`. One per trigger, because all are measured on
   /// every frame and only one of them is the popup's anchor.
   pub fn index(self) -> usize {
     match self {
       TitleMenu::Table => 0,
       TitleMenu::Encoding => 1,
+      TitleMenu::Update => 2,
+    }
+  }
+}
+
+/// How often the automatic check runs: once shortly after start, then daily.
+const AUTO_CHECK_DELAY: Duration = Duration::from_secs(30);
+const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// A failed automatic check waits this long before trying again, so a laptop
+/// waking from sleep does not stack retries.
+const AUTO_RETRY_BACKOFF: Duration = Duration::from_secs(10 * 60);
+
+/// The update surface's state machine. One enum instead of a handful of
+/// booleans, so the panel cannot show "downloading" and "up to date" at once.
+#[derive(Clone, Debug, Default)]
+pub enum UpdatePhase {
+  #[default]
+  Idle,
+  Checking,
+  UpToDate,
+  Available(UpdateInfo),
+  Downloading {
+    info: UpdateInfo,
+    got: u64,
+    total: Option<u64>,
+  },
+  Ready {
+    info: UpdateInfo,
+    installer: PathBuf,
+    bytes: u64,
+  },
+  Failed(String),
+}
+
+/// Runtime state of the update machinery. Not persisted: the check runs again
+/// on the next start.
+pub struct UpdateState {
+  pub phase: UpdatePhase,
+  pub last_check: Option<Instant>,
+  /// When the last check failed; drives the automatic retry backoff.
+  pub last_failure: Option<Instant>,
+  /// True after Cancel was pressed, until the download thread reports back.
+  pub cancelling: bool,
+  /// Only one automatic loop per process.
+  pub auto_running: bool,
+  pub cancel: Arc<AtomicBool>,
+}
+
+impl Default for UpdateState {
+  fn default() -> Self {
+    Self {
+      phase: UpdatePhase::Idle,
+      last_check: None,
+      last_failure: None,
+      cancelling: false,
+      auto_running: false,
+      cancel: Arc::new(AtomicBool::new(false)),
     }
   }
 }
@@ -261,7 +326,10 @@ pub struct PeekApp {
   /// Window-space bounds of each title-bar trigger, written during prepaint.
   /// A popup has to sit under the thing that opened it, and GPUI gives a view no
   /// other way to learn where its own child ended up.
-  pub title_anchors: [Option<Bounds<Pixels>>; 2],
+  pub title_anchors: [Option<Bounds<Pixels>>; 3],
+  /// Update check / download / install state. Owned here so the title bar can
+  /// render it and the background tasks can land results in one place.
+  pub update: UpdateState,
   /// Grid presentation for the active tab. CSV files open in `Table`; the
   /// title bar's two-segment switch is the escape hatch back to raw lines.
   pub view_mode: ViewMode,
@@ -426,7 +494,8 @@ impl PeekApp {
       current_match: 0,
       panel: Panel::None,
       title_menu: None,
-      title_anchors: [None, None],
+      title_anchors: [None, None, None],
+      update: UpdateState::default(),
       view_mode: ViewMode::Text,
       bottom_tab: BottomTab::Matches,
       bottom_open: false,
@@ -1542,6 +1611,234 @@ impl PeekApp {
     }
     let snapshot = self.session_snapshot();
     std::thread::spawn(move || crate::session_state::save(&snapshot));
+  }
+
+  // ---------------------------------------------------------------- updates
+
+  /// Start the automatic update check: once 30 s after boot, then daily.
+  ///
+  /// Called once from `platform::boot`. Re-reading the phase each tick means a
+  /// check that is already running is never stacked, and a failure backs off
+  /// for [`AUTO_RETRY_BACKOFF`] instead of hammering the endpoint.
+  pub fn start_auto_update_loop(&mut self, cx: &mut Context<Self>) {
+    if self.update.auto_running {
+      return;
+    }
+    self.update.auto_running = true;
+
+    cx.spawn(async move |this, cx| {
+      // Let session restore and the first frame finish before competing for
+      // the network.
+      cx.background_executor().timer(AUTO_CHECK_DELAY).await;
+
+      loop {
+        let keep = this.update(cx, |app, cx| {
+          if app.auto_check_allowed() {
+            app.check_updates(cx);
+          }
+          true
+        });
+        if !matches!(keep, Ok(true)) {
+          break;
+        }
+        cx.background_executor()
+          .timer(AUTO_CHECK_INTERVAL)
+          .await;
+      }
+
+      let _ = this.update(cx, |app, _| app.update.auto_running = false);
+    })
+    .detach();
+  }
+
+  /// Whether the automatic tick may start a check now.
+  fn auto_check_allowed(&self) -> bool {
+    matches!(
+      self.update.phase,
+      UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Failed(_)
+    ) && self
+      .update
+      .last_failure
+      .is_none_or(|at| at.elapsed() >= AUTO_RETRY_BACKOFF)
+  }
+
+  /// Fetch the manifest on the background executor and land the result.
+  pub fn check_updates(&mut self, cx: &mut Context<Self>) {
+    if matches!(
+      self.update.phase,
+      UpdatePhase::Checking | UpdatePhase::Downloading { .. }
+    ) {
+      return;
+    }
+    self.update.phase = UpdatePhase::Checking;
+    cx.notify();
+
+    cx.spawn(async move |this, cx| {
+      let result = cx
+        .background_executor()
+        .spawn(async move { UpdateService::new().check() })
+        .await;
+      let _ = this.update(cx, |app, cx| app.finish_check(result, cx));
+    })
+    .detach();
+  }
+
+  fn finish_check(&mut self, result: anyhow::Result<UpdateStatus>, cx: &mut Context<Self>) {
+    self.update.last_check = Some(Instant::now());
+    self.update.phase = match result {
+      Ok(UpdateStatus::UpToDate) => UpdatePhase::UpToDate,
+      Ok(UpdateStatus::Available(info)) => {
+        log::info!("发现新版本 {}", info.version);
+        UpdatePhase::Available(info)
+      }
+      Ok(UpdateStatus::NoPackageForPlatform) => {
+        UpdatePhase::Failed("这个版本没有发布 Windows 安装包".to_string())
+      }
+      Err(err) => {
+        self.update.last_failure = Some(Instant::now());
+        log::warn!("检查更新失败: {err:#}");
+        UpdatePhase::Failed(format!("{err:#}"))
+      }
+    };
+    cx.notify();
+  }
+
+  /// Download the installer in the background, moving progress into the panel
+  /// on a 100 ms heartbeat.
+  pub fn download_update(&mut self, cx: &mut Context<Self>) {
+    let UpdatePhase::Available(info) = self.update.phase.clone() else {
+      return;
+    };
+    self.update.cancelling = false;
+    self.update.cancel = Arc::new(AtomicBool::new(false));
+    let cancel = self.update.cancel.clone();
+    self.update.phase = UpdatePhase::Downloading {
+      info: info.clone(),
+      got: 0,
+      total: None,
+    };
+    cx.notify();
+
+    let (sender, receiver) = std::sync::mpsc::channel::<DownloadProgress>();
+
+    cx.spawn(async move |this, cx| {
+      let result = cx
+        .background_executor()
+        .spawn(async move {
+          let dir = update::staging_dir()?;
+          UpdateService::new().download_with_progress(&info, &dir, &cancel, &mut |progress| {
+            let _ = sender.send(progress);
+          })
+        })
+        .await;
+      let _ = this.update(cx, |app, cx| app.finish_download(result, cx));
+    })
+    .detach();
+
+    // Sample the channel instead of repainting per chunk: the transfer must
+    // not become the frame-rate bottleneck.
+    cx.spawn(async move |this, cx| {
+      loop {
+        cx.background_executor()
+          .timer(Duration::from_millis(100))
+          .await;
+
+        let mut latest = None;
+        while let Ok(progress) = receiver.try_recv() {
+          latest = Some(progress);
+        }
+
+        let keep = this.update(cx, |app, cx| {
+          let UpdatePhase::Downloading { got, total, .. } = &mut app.update.phase else {
+            return false;
+          };
+          if let Some(progress) = latest {
+            *got = progress.got;
+            *total = progress.total;
+            cx.notify();
+          }
+          true
+        });
+        if !matches!(keep, Ok(true)) {
+          break;
+        }
+      }
+    })
+    .detach();
+  }
+
+  /// Land a download. Cancellation returns to [`UpdatePhase::Available`] so
+  /// the user can retry without re-checking.
+  fn finish_download(&mut self, result: anyhow::Result<DownloadOutcome>, cx: &mut Context<Self>) {
+    self.update.cancelling = false;
+    let info = match &self.update.phase {
+      UpdatePhase::Downloading { info, .. } => info.clone(),
+      _ => return,
+    };
+
+    self.update.phase = match result {
+      Ok(DownloadOutcome::Completed(downloaded)) => UpdatePhase::Ready {
+        info,
+        installer: downloaded.path,
+        bytes: downloaded.bytes,
+      },
+      Ok(DownloadOutcome::Cancelled) => UpdatePhase::Available(info),
+      Err(err) => {
+        log::warn!("下载更新失败: {err:#}");
+        UpdatePhase::Failed(format!("{err:#}"))
+      }
+    };
+    cx.notify();
+  }
+
+  /// Ask the download to stop. The panel stays on "downloading" until the
+  /// background thread reports back, showing "正在取消…" instead of pretending
+  /// the partial file is already gone.
+  pub fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
+    if !matches!(self.update.phase, UpdatePhase::Downloading { .. }) || self.update.cancelling {
+      return;
+    }
+    self.update.cancelling = true;
+    self.update.cancel.store(true, Ordering::Relaxed);
+    cx.notify();
+  }
+
+  /// Start the verified installer. Returns whether the app is quitting.
+  ///
+  /// The session is flushed first: "updated and my tabs are gone" is the
+  /// failure users remember.
+  pub fn install_update(&mut self, cx: &mut Context<Self>) -> bool {
+    let UpdatePhase::Ready { installer, .. } = &self.update.phase else {
+      return false;
+    };
+    let installer = installer.clone();
+
+    match update::hand_off_installer(&installer) {
+      Ok(()) => {
+        self.save_session_now();
+        cx.quit();
+        true
+      }
+      Err(err) => {
+        self.update.phase = UpdatePhase::Failed(format!("{err:#}"));
+        cx.notify();
+        false
+      }
+    }
+  }
+
+  /// Open the update popup, starting a check when it has nothing to show.
+  pub fn toggle_update_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    let opening = self.title_menu != Some(TitleMenu::Update);
+    self.toggle_title_menu(TitleMenu::Update, window, cx);
+    if opening
+      && matches!(
+        self.update.phase,
+        UpdatePhase::Idle | UpdatePhase::Failed(_)
+      )
+    {
+      self.check_updates(cx);
+    }
   }
 
   /// Read the last workspace and reopen its active tab. Called once, after the

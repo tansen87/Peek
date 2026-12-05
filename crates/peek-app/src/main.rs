@@ -30,6 +30,8 @@ fn main() {
     .with_quit_mode(QuitMode::Explicit)
     .run(|cx| {
       gpui_kit::init(cx);
+      // Installers staged by an earlier run are debris once this launch starts.
+      peek::update::clean_staging_dir();
       gpui_kit::component::set_locale("zh-CN");
       // Light is the default: it matches the rest of the desktop and reads as
       // the neutral choice. `Ctrl+T` still swaps to the dark palette (and the
