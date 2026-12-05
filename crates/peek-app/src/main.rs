@@ -25,9 +25,9 @@ fn main() {
 
   gpui_kit::application()
     .with_assets(peek::assets::Assets)
-    // Closing the window hides it; only the tray's Quit (or `cx.quit()`)
-    // ends the process, which matches the Tauri build's `prevent_close`.
-    .with_quit_mode(QuitMode::Explicit)
+    // Closing the last window ends the process. The should-close hook still
+    // flushes the workspace first; the tray's Quit is just a second exit.
+    .with_quit_mode(QuitMode::LastWindowClosed)
     .run(|cx| {
       gpui_kit::init(cx);
       // Installers staged by an earlier run are debris once this launch starts.

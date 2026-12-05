@@ -75,9 +75,9 @@ crates/peek-app/            GPUI 应用(包名 peek,edition 2024)
   src/views/find_panel.rs     只剩编码选择的对话框
   src/views/tests.rs          视图级测试(真实窗口、真实键位)
   src/theme.rs                唯一色板 + 派生 token + 主题切换
-  src/platform/mod.rs         boot:关闭→托盘、托盘、焦点、启动文件参数
-  src/platform/tray.rs        tray-icon 0.27 + 120ms MenuEvent 轮询
-  src/platform/window.rs      Win32 ShowWindow(SW_HIDE)(GPUI 没有 hide())
+  src/platform/mod.rs         boot:关窗保存并退出、托盘、焦点、启动文件参数
+  src/platform/tray.rs        tray-icon 0.27 + 120ms MenuEvent 轮询(显示 / 退出)
+  src/platform/window.rs      Win32 窗口辅助:activate_window、去掉 DWM 强调色描边
   build.rs                    把 peek.rc 编成资源:窗口/任务栏图标
   peek.rc                     `1 ICON "icons/icon.ico"`-id 必须是 1
   icons/                      托盘与打包图标;tray.rs 用 include_bytes!("../../icons/32x32.png")
@@ -229,8 +229,8 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 
 **坑 3:测试套件挂死而不是失败.** 见 §8 的 `run_until_parked` 与 `drain`.
 
-**坑 4:关了窗口进程还在,下次 `cargo run` 链接报 `LNK1104: 无法打开文件`.**
-关窗被 `on_window_should_close` 改成"隐藏到托盘"(`QuitMode::Explicit`).退出必须走托盘「退出」或终端 `Ctrl+C`.
+**坑 4:关窗后 exe 仍被占用,下次 `cargo run` 链接报 `LNK1104: 无法打开文件`.**
+关窗现在是"保存工作区并退出"(`QuitMode::LastWindowClosed` + `on_window_should_close` 返回 `true`).如果仍报占用,说明有一个没退干净的 `peek.exe`(常见于调试中断),先用任务管理器结束它.
 
 **坑 5:本机沙箱里的 `git rm -r` 会波及无关文件.** 实测一条命令指定 8 个路径,导致 278 个无关的已跟踪文件从工作区消失.删文件用 `rm -f` 逐个/小批量,每步 `git status --short` 核对数量.
 
@@ -286,8 +286,8 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 - **2 空格缩进**,行长不硬性(现存最长约 118 列).仓库**没有** `rustfmt.toml`,而 rustfmt 默认 4 空格--`cargo fmt --check` 现在会吐出 7000+ 行 diff.**不要跑 `cargo fmt`**,那会把整个仓库重排成噪音.
 - 注释写"为什么"(英文),用户可见字符串用中文.已有注释里引用的旧实现(React/Tauri)是**历史对照**,不是待办.
 - 错误用 `anyhow::Result`;UI 线程不做磁盘 IO;非测试代码不 `unwrap()`(`main.rs` 开窗那一处 `expect` 是唯一例外).
-- 平台分支:`#[cfg(windows)]` 之外**必须**留可用的 fallback(`window.rs` 里隐藏失败就 `minimize_window()`),因为只有 Windows 被实测.
-- 依赖克制:目前只有 `gpui-kit`、`tray-icon`、`png`、`encoding_rs(_io)`、`regex`、`log`、`env_logger`、`anyhow`、`windows`/`raw-window-handle`;build-dependencies 只有 `embed-resource`(嵌图标).加依赖前先问一下.
+- 平台分支:`#[cfg(windows)]` 之外**必须**留可用的 fallback,因为只有 Windows 被实测.
+- 依赖克制:目前只有 `gpui-kit`、`tray-icon`、`png`、`encoding_rs(_io)`、`regex`、`log`、`env_logger`、`anyhow`、`windows`/`raw-window-handle`,以及更新链路的 `serde`/`serde_json`/`semver`/`minisign-verify`/`ureq`;build-dependencies 只有 `embed-resource`(嵌图标).加依赖前先问一下.
 
 ---
 
@@ -301,7 +301,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 | 列统计(全文件扫描、Top 值、直方图) | 已删除;统计改用外部工具 |
 | 书签(Alt+M / F2) | `app.rs` 的 `toggle_bookmark`/`step_bookmark` + 行号槽标记道 |
 | 列筛选(扫描、保留行号、关闭恢复) | `text_ops::filter_file` + `app.rs` 的 `start_filter`/`clear_filter`/`load_filtered_window` + `views/find_bar.rs` 的 Filter 行 |
-| 会话恢复/最近打开 | `src/session_state.rs` + `app.rs` 的 `session_snapshot`/`restore_session`;隐藏与托盘退出是同步保存点 |
+| 会话恢复/最近打开 | `src/session_state.rs` + `app.rs` 的 `session_snapshot`/`restore_session`;关窗与托盘退出是同步保存点 |
 | 结果面板的高度与拖拽分割线 | `views/main_view.rs` 的 `body`(`v_resizable` + `resizable_panel().size/size_range`)、`results_strip` 的 `h_full`/`flex_1` |
 | 行网格的滚动条 / 横向滚动 | `views/main_view.rs` 的 `grid_area`(两条 `Scrollbar` 共用列表的 `base_handle`)、`line_grid` 里 `with_width_from_item` + `ListHorizontalSizingBehavior::Unconstrained`、`app.rs` 的 `longest_line_row` |
 | 窗口/任务栏图标 | `build.rs` + `peek.rc` + `icons/icon.ico` |

@@ -42,7 +42,7 @@ RUST_LOG=peek=debug cargo run -p peek    # 开日志
 |---|---|
 | `crates/large-text-core/src/file_reader.rs` | mmap、编码检测(UTF-8/UTF-16/GBK/GB18030/BIG5…) |
 | `crates/large-text-core/src/line_indexer.rs` / `search_engine.rs` / `replacer.rs` | 增量行索引 / 多线程搜索 / 流式替换 |
-| `crates/peek-app/src/main.rs` | 进程入口:日志、窗口、**键位表**(`KeyBinding`)、托盘 |
+| `crates/peek-app/src/main.rs` | 进程入口:日志、窗口、**键位表**(`KeyBinding`)、托盘、`QuitMode::LastWindowClosed` |
 | `crates/peek-app/src/lib.rs` | 模块导出、`actions!` 声明 |
 | `crates/peek-app/src/app.rs` | `PeekApp`——**唯一状态持有者**,开文件/取窗/标签/表格状态 |
 | `crates/peek-app/src/actions.rs` | 面板开关、搜索、跳转、换编码、替换 |
@@ -71,7 +71,7 @@ RUST_LOG=peek=debug cargo run -p peek    # 开日志
 7. **不要删 `build.rs` 与 `peek.rc`。** 窗口/任务栏图标靠它们在链接期嵌进 exe(`WindowOptions::icon` 仅 X11 有效)。界面内的 lucide SVG 是另一套,走 `gpui_kit::assets`。
 8. **颜色只能来自 `cx.theme()` 或 `theme::*`**,视图里不写十六进制。
 9. **持有 `&mut PeekApp` 时不要 `entity.read(cx)` 同一个 app**,会触发 GPUI double-borrow panic。面板数据用 `PanelContext` 按值传。
-10. **关窗 = 隐藏到托盘,进程不退出。** `peek.exe` 被占用时下次 `cargo run` 会在链接阶段报 `LNK1104: 无法打开文件`——先用托盘「退出」或终端 `Ctrl+C` 结束进程。
+10. **关窗 = 保存工作区并退出进程。** `QuitMode::LastWindowClosed` + `on_window_should_close` 返回 `true`;托盘「退出」是第二条退出路径,不再有"隐藏到托盘".若下次 `cargo run` 仍报 `LNK1104: 无法打开文件`,说明上一次进程没退干净,先用任务管理器结束残留 `peek.exe`。
 11. **触及状态不变量或引擎契约时,先补一个会失败的测试,再改实现。**
 12. 非测试代码不 `unwrap()`(`main.rs` 开窗那处 `expect` 是唯一例外);错误用 `anyhow::Result`;加依赖前先问(现在只有 gpui-kit、tray-icon、png、encoding_rs(_io)、regex、log、env_logger、anyhow、windows/raw-window-handle,以及更新链路的 serde/serde_json/semver/minisign-verify/ureq)。
 13. **更新公钥与清单地址是编译期常量。** `update.rs` 的 `UPDATE_PUBKEY` / `UPDATE_ENDPOINTS` 不接受设置项或环境变量:能改配置就能让应用接受任意安装包。发布私钥只放 CI secret(`PEEK_MINISIGN_KEY`),绝不进仓库。

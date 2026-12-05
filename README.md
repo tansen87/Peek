@@ -36,7 +36,7 @@ Peek 是一款高效的大文件文本查看器,基于 Rust + GPUI 构建,支持
 
 ### 用户界面
 - **深色/浅色模式**: 支持主题切换
-- **系统托盘**: 可最小化到系统托盘,方便快速访问
+- **系统托盘**: 托盘菜单可显示窗口或退出程序(关闭窗口本身会保存工作区并直接退出)
 - **流畅滚动**: 即使大文件也能保持流畅的滚动体验
 
 ## 安装与更新
@@ -111,7 +111,7 @@ RUST_LOG=peek=debug cargo run -p peek      # 只看本 crate
 
 ### 两个坑
 
-- **关闭窗口 = 隐藏到托盘,进程不退出**(`QuitMode::Explicit` + `on_window_should_close`)。调试时用托盘的「退出」或终端 `Ctrl+C` 结束,否则 `peek.exe` 被占用,下次 `cargo run` 会在链接阶段报 `LNK1104: 无法打开文件`。
+- **关闭窗口 = 保存工作区并退出进程**(`QuitMode::LastWindowClosed` + `on_window_should_close`)。若关窗后仍提示 `peek.exe` 被占用(下次 `cargo run` 报 `LNK1104: 无法打开文件`),说明有调试中断遗留的进程,用任务管理器结束即可。
 - 想用调试器看局部变量时:`[profile.dev]` 现在是 `debug = "limited"`(只有行号表,能断点、看不到变量值),临时改成 `debug = 2` 即可。
 
 ### 测试

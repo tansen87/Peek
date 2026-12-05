@@ -562,11 +562,13 @@ impl PeekApp {
         WindowControlArea::Close,
         true,
         cx,
-        // The listener already holds `&mut PeekApp`: hand it over instead of
-        // re-entering the entity through `Entity::update`, which would lease
-        // the app twice and panic (AGENTS §4.9).
-        cx.listener(|this, _, window, cx| {
-          crate::platform::close_to_tray_from(this, window, cx)
+        // Closing quits: flush the workspace, then let the window go.
+        // `QuitMode::LastWindowClosed` turns that into a process exit. The
+        // listener already holds `&mut PeekApp`, so nothing re-enters the
+        // entity (AGENTS §4.9).
+        cx.listener(|this, _, window, _cx| {
+          this.save_session_now();
+          window.remove_window();
         }),
       ));
 

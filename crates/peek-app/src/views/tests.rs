@@ -1950,30 +1950,29 @@ fn the_title_bar_holds_everything_in_one_row(cx: &mut TestAppContext) {
   teardown(&mut cx);
 }
 
-/// The title-bar close button shares the "hide to tray" path with the system
-/// close button, but its click listener already holds `&mut PeekApp`.
-/// Re-entering the entity through `Entity::update` (as `close_to_tray` does)
-/// leases it twice and panics; on Windows that panic runs inside the window
-/// procedure, aborts the process, and the window freezes for a moment before
-/// disappearing. The path must instead take the listener's `&mut self`.
+/// The title-bar close button must really close: no hide-to-tray notice, and
+/// the window is handed to `QuitMode::LastWindowClosed`, which ends the
+/// process. The listener already holds `&mut PeekApp`, so it must not re-enter
+/// the entity (AGENTS §4.9) — the old `Entity::update` path panicked here and
+/// aborted the process on a real click.
 #[gpui_kit::test]
-fn clicking_the_close_button_hides_without_reentering_the_app(cx: &mut TestAppContext) {
-  let (app, mut cx) = boot(cx);
+fn clicking_the_close_button_quits_without_hiding(cx: &mut TestAppContext) {
+  let (_app, mut cx) = boot(cx);
   cx.update(|window, cx| {
     let _ = window.draw(cx);
   });
 
-  cx.update(|window, cx| window.click("win-close", cx));
-  cx.update(|window, cx| {
-    let _ = window.draw(cx);
+  // Read the notices in the same update: `remove_window` marks the last window
+  // for removal, and the harness removes it when this update finishes, so a
+  // second `cx.update` would have no window to hand out.
+  let notes = cx.update(|window, cx| {
+    window.click("win-close", cx);
+    window.notifications(cx).len()
   });
+  assert_eq!(notes, 0, "closing must not leave a hide-to-tray notice");
 
-  let notes = cx.update(|window, cx| window.notifications(cx).len());
-  assert_eq!(notes, 1, "closing hides to the tray and says so once");
-  app.update(&mut cx, |app, _| {
-    assert!(app.tabs.is_empty(), "closing the window must not quit the app");
-  });
-  teardown(&mut cx);
+  // No `teardown`: the click already closed the only window, which is the
+  // whole point of the test.
 }
 
 /// Every update phase has a card: none of them may panic while painting, and
