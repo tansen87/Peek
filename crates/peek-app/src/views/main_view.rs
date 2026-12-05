@@ -516,9 +516,11 @@ impl PeekApp {
         WindowControlArea::Close,
         true,
         cx,
-        cx.listener(|_, _, window, cx| {
-          let view = cx.entity();
-          crate::platform::close_to_tray(&view, window, cx)
+        // The listener already holds `&mut PeekApp`: hand it over instead of
+        // re-entering the entity through `Entity::update`, which would lease
+        // the app twice and panic (AGENTS §4.9).
+        cx.listener(|this, _, window, cx| {
+          crate::platform::close_to_tray_from(this, window, cx)
         }),
       ));
 

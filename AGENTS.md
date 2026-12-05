@@ -1,38 +1,126 @@
 # AGENTS.md
 
-**动手前先读 [`docs/index.md`](./docs/index.md).** 那份是仓库的权威上下文:目录地图、状态不变量、引擎契约、五个踩过的坑、改动落点、验证清单.本文件只放"不知道就会出事"的硬约束,细节一律以 `docs/index.md` 为准.
+给 AI 代理的入口文档。**人**看的在 [`README.md`](./README.md),**细节**在 [`docs/index.md`](./docs/index.md)。
 
-## 这是什么
+本文件只写两件事:不知道就会出事 / 会白跑一遍的硬约束,以及"想改 X 该读哪"。冲突时以 `docs/index.md` 为准——它是权威上下文,本文件是它的门禁摘要。
 
-单个 Rust + GPUI 原生进程的 Windows 大文件文本查看器.**旧的 Tauri 2 + React + Vite 栈已全量删除**-不要重新引入 `package.json`、`vite.config.ts`、`src-tauri/`,也不要按"前后端 + IPC"的思路理解这个仓库.
+> 最后校验:2026-12-02。`cargo test -p peek` = 89 个 lib 测试 + 1 个集成测试(`crates/peek-app/tests/probe_min.rs`),约 0.5s 全绿。
 
-## 五条先决条件
+---
 
-1. 包名是 `peek`,不是目录名 `peek-app`:`cargo run -p peek`、`cargo test -p peek`.`-p peek-app` 会报 `did not match any packages`.
-2. **不要跑 `cargo fmt`.** 代码是 2 空格手写、仓库没有 `rustfmt.toml`,而 rustfmt 默认 4 空格,`cargo fmt --check` 现在有 7000+ 行 diff.格式化会让整个 diff 变成噪音.
-3. **不要在 `uniform_list` 的 item 闭包里做 IO 或改窗口状态.** 那个闭包每帧还会被 `measure_item` 用 `ix..ix+1` 调一次来量行高,把测量当成滚动会让应用每帧重读文件.
-4. **测试里不要用 `run_until_parked()`**,它对本应用可能永不返回.用 `views/tests.rs` 里的 `settle()`(给后台线程墙钟时间)和 `drain()`(有上限的 tick 循环,livelock 会断言失败).
-5. 关窗 = 隐藏到托盘,进程不退出.`peek.exe` 被占用时下次 `cargo run` 会在链接阶段报 `LNK1104: 无法打开文件`,先结束进程(托盘「退出」或终端 `Ctrl+C`).
+## 1. 这是什么
 
-## 改之前
+单个 **Rust + GPUI 原生进程**的 Windows 大文件文本查看器(GB 级日志、CSV 表格)。约 10.5k 行,两个 crate。
 
-- **不要删 `crates/peek-app/build.rs` 与 `peek.rc`**:窗口和任务栏图标靠它们在链接期嵌进 exe(`WindowOptions::icon` 仅 X11 有效).界面内的 lucide SVG 图标是另一套,走 `gpui_kit::assets`.
-- 触及 `PeekApp` 的状态不变量(`docs/index.md` §5)或 `get_lines` 的引擎契约(§6,`lines.len()` 在文末合法地比 `line_count` 少 1),先补一个会失败的测试再改实现.
-- UI 线程不读磁盘:重活一律 `cx.background_spawn`,结果用 `this.update_in` 落状态.同步孪生 `*_blocking` 只给测试用.
-- 颜色只能来自 `cx.theme()` 或 `theme::*`,视图里不写十六进制.
-- 在辅助函数里构造会进 a11y 树的元素(`Label`/`Button`/`Checkbox`)必须显式给 id:GPUI 默认拿**源码位置**当 id,辅助函数被调两次就会撞 id,debug 下直接 panic(`Duplicate a11y node id`),而测试不会激活 a11y、测不出来(§9 坑 6).
+- `crates/large-text-core` —— 纯引擎:文件读取、编码识别、行索引、搜索、替换。**零 UI、零 GPUI 依赖**(edition 2021)。
+- `crates/peek-app` —— GPUI 应用,**包名是 `peek`**(edition 2024,`rust-version 1.91`),依赖 `gpui-kit 0.11`。
 
-## 改完
+**没有前端。** Tauri 2 + React + Vite 已在 2026-11-29 全量删除:`src-tauri/`、`package.json`、`vite.config.ts` 都不在了,git 历史里有。不要重新引入,也不要按"前后端 + IPC + serde 边界"理解这个仓库——它没有 IPC。`docs/design/` 下两份迁移方案描述的是已删除的旧栈,只能当背景。
+
+只有 Windows 实测过。macOS / Linux 有 `#[cfg]` 分支但未验证。无 CI、无安装器。
+
+---
+
+## 2. 30 秒速查
 
 ```bash
-cargo test -p peek           # 40 项全绿,约 0.1 秒;卡住或超时就是又 livelock 了
-cargo check -p peek --bins   # 除 Windows 增量锁文件的环境噪音外不应有警告
+cargo run -p peek                        # 空窗口
+cargo run -p peek -- "D:\logs\big.log"   # 顺带打开一个文件
+cargo test -p peek                       # 89 + 1 项,约 0.5s;卡住 = 又 livelock 了
+cargo test -p peek --lib ensure_range    # 单个用例按名字过滤
+cargo check -p peek --bins               # 只应有一条 Windows 增量锁文件的环境噪音警告
+RUST_LOG=peek=debug cargo run -p peek    # 开日志
 ```
 
-## 文档索引
+包名是 `peek`,**不是目录名 `peek-app`**:`-p peek-app` 会报 `did not match any packages`。增量编译约 10 秒,时间基本花在链接。
+
+---
+
+## 3. 目录地图(只列你会动的)
+
+| 路径 | 内容 |
+|---|---|
+| `crates/large-text-core/src/file_reader.rs` | mmap、编码检测(UTF-8/UTF-16/GBK/GB18030/BIG5…) |
+| `crates/large-text-core/src/line_indexer.rs` / `search_engine.rs` / `replacer.rs` | 增量行索引 / 多线程搜索 / 流式替换 |
+| `crates/peek-app/src/main.rs` | 进程入口:日志、窗口、**键位表**(`KeyBinding`)、托盘 |
+| `crates/peek-app/src/lib.rs` | 模块导出、`actions!` 声明 |
+| `crates/peek-app/src/app.rs` | `PeekApp`——**唯一状态持有者**,开文件/取窗/标签/表格状态 |
+| `crates/peek-app/src/actions.rs` | 面板开关、搜索、跳转、换编码、替换 |
+| `crates/peek-app/src/text_ops.rs` | 原 tauri command 的纯函数版(同步阻塞,调用方负责丢进后台) |
+| `crates/peek-app/src/session.rs` / `session_state.rs` | 文件会话/行边界/流式替换 · 工作区快照与最近列表 |
+| `crates/peek-app/src/csv.rs` | 分隔符识别、RFC 4180 切分、列宽/数字列、筛选条件解析(纯函数) |
+| `crates/peek-app/src/views/main_view.rs` | 自绘标题栏、标签条、行网格、表格模式、结果面板、状态栏(1768 行,最大的文件) |
+| `crates/peek-app/src/views/find_bar.rs` / `find_panel.rs` | 查找/替换/跳转的内联条 · 只剩编码选择的对话框 |
+| `crates/peek-app/src/views/tests.rs` | 视图级测试(真实窗口、真实键位,2194 行) |
+| `crates/peek-app/src/theme.rs` | 唯一色板 + 派生 token + 主题切换 |
+| `crates/peek-app/build.rs` + `peek.rc` | 链接期把 `icons/icon.ico` 嵌进 exe(窗口/任务栏图标) |
+
+---
+
+## 4. 硬约束(违反就出事,不是风格偏好)
+
+1. **不要跑 `cargo fmt`。** 代码是 2 空格手写,仓库没有 `rustfmt.toml`,rustfmt 默认 4 空格,`cargo fmt --check` 现在有 7000+ 行 diff。格式化会把整个 diff 变成噪音。
+2. **不要在 `uniform_list` 的 item 闭包里做 IO 或改窗口状态。** 那个闭包每帧还会被 `measure_item` 用 `ix..ix+1` 调一次来量行高,把测量当滚动 = 每帧重读文件(坑 2)。
+3. **UI 线程不读磁盘。** 重活一律 `cx.background_spawn`,结果用 `this.update_in` 落状态;每个异步路径都有一个 `*_blocking` 同步孪生,只给测试用。
+4. **测试里不要用 `run_until_parked()`**,它对本应用可能永不返回。用 `views/tests.rs` 的 `settle()`(给后台线程墙钟时间)和 `drain()`(有上限的 tick 循环,livelock 会断言失败)。
+5. **测试模块不要 `use gpui_kit::*`**,glob 会把 `gpui::test` 带进作用域 shadow `#[test]`,报 "recursion limit reached"。逐个名字导入。
+6. **辅助函数里构造的、会进 a11y 树的元素必须显式给 id**(`Label`/`Button`/`Checkbox`)。GPUI 默认拿**源码位置**当 `ElementId`,同一辅助函数被调两次就撞 id,debug 下直接 panic(`Duplicate a11y node id`)。见 §5。
+7. **不要删 `build.rs` 与 `peek.rc`。** 窗口/任务栏图标靠它们在链接期嵌进 exe(`WindowOptions::icon` 仅 X11 有效)。界面内的 lucide SVG 是另一套,走 `gpui_kit::assets`。
+8. **颜色只能来自 `cx.theme()` 或 `theme::*`**,视图里不写十六进制。
+9. **持有 `&mut PeekApp` 时不要 `entity.read(cx)` 同一个 app**,会触发 GPUI double-borrow panic。面板数据用 `PanelContext` 按值传。
+10. **关窗 = 隐藏到托盘,进程不退出。** `peek.exe` 被占用时下次 `cargo run` 会在链接阶段报 `LNK1104: 无法打开文件`——先用托盘「退出」或终端 `Ctrl+C` 结束进程。
+11. **触及状态不变量或引擎契约时,先补一个会失败的测试,再改实现。**
+12. 非测试代码不 `unwrap()`(`main.rs` 开窗那处 `expect` 是唯一例外);错误用 `anyhow::Result`;加依赖前先问(现在只有 gpui-kit、tray-icon、png、encoding_rs(_io)、regex、log、env_logger、anyhow、windows/raw-window-handle)。
+
+---
+
+## 5. 测试抓不到的"静默失败"
+
+这些不会让 `cargo test` 变红,只会让界面看起来"怪"或让 debug 构建闪退。**改 UI 前先看完这张表**,细节与守卫在 `docs/index.md` §9(坑 6–12)。
+
+| 症状 | 真因 | 正确做法 |
+|---|---|---|
+| 点「查找」闪退 `Duplicate a11y node id` | 无 id 的 `Label` 用源码位置当 id,辅助函数调两次撞车;测试不激活 a11y,测不出来 | 显式 `Label::new(..).id("...")` / `Checkbox::new("...")` |
+| 图标处一片空白,无报错 | `gpui_kit::assets` 只打包 106 个图标,`IconName` 有 1800+;缺的静默不画 | 在 `src/assets.rs` 补自己的图标,并加进 `the_title_bar_icons_are_bundled` |
+| 行号/表头与内容差一行、拖条往反方向跑 | `offset()` 是**负数**;浮点负转 `usize` 饱和成 0,不是回绕 | 行号槽先 `(-offset().y)` 再 floor,表头直接 `ml(px(offset.x))` |
+| 按钮"没靠右",右边空一截 | `ThemeColor` 未赋值字段 alpha = 0:按钮透明但占位 | 每组 `button_*` 的 base/hover/active/foreground 全赋值,跑 `every_button_style_has_a_visible_colour` |
+| 点行号后整行不变色,按一下键才"好" | `.hover` 是状态样式,永远画在基样式之上,盖住 wash | `.hover` 里判断 `picked`,选中行不再上色 |
+| `Ctrl+C` 复制整行失效 / 串到别处 | action 监听器默认**消费** action | 不处理时必须 `cx.propagate()` |
+| 弹层位置飘到行中间往下 30px | `deferred(anchored)` 的坐标是父容器相对位置,不是窗口坐标 | 触发器 prepaint 用 `canvas` 记 `title_anchors`,弹层挂根节点末尾 |
+| `Esc` 关不掉面板 | `InputState` 自己的 `escape` 绑定优先级高于作用域绑定 | 在容器上 `on_key_down` 先截 + `stop_propagation()`;打开下拉时把焦点还给 `focus_handle` |
+| 勾选框点了没反应 / 永远显示不勾 | 对话框 builder 捕获了 `open()` 那一刻的 `bool` 快照 | 每帧 `weak.upgrade()?.read(cx)` 读实时值 |
+| 选完分隔符,下面那格像被 hover | 透明 scrim 不加 `.occlude()`,点击穿透到网格 | scrim 加 `.occlude()` |
+
+---
+
+## 6. 两个契约,别"顺手对齐"
+
+- **`get_lines(start, end)`**:1-based、左闭右开、最多 1000 行(`MAX_LINES_PER_REQUEST`);越界不报错,补空串。
+- **`line_count()` 把结尾换行之后的位置也算一行**:20 行文本 → 21。而文件末尾没有字节可读,`get_lines` **不会**造出那一行,所以"整文件在一个窗口里"时 `lines.len()` 合法地比 `line_count` 少 1。这是故意的既有契约,被 `text_ops::tests::get_lines_*` 与 `views::tests::opens_a_file_into_the_grid` 钉着。**不要为了"对齐"给 `get_lines` 补空行**——那会让 `list_len()`、`window_reaches_end()` 的语义同时崩,历史 CPU 占满的 bug(坑 2)就由此而来。
+
+其余状态不变量(`busy` vs `searching`、`window_start`、表头偏移、筛选后的列表下标、`pending_*` 下一帧消费)见 `docs/index.md` §5。
+
+---
+
+## 7. 改完
+
+```bash
+cargo test -p peek           # 89 + 1 项全绿,约 0.5s;挂住或超时就是又 livelock 了
+cargo check -p peek --bins   # 除 Windows 增量锁文件噪音外不应有警告
+```
+
+动到取窗/滚动/表格时还要开真窗口看:`20 行内的短文件`(CPU 应立刻归零)、`GB 级文件`(滚到末尾、跳行、搜索、替换)、`.csv`(表头跟着列左移、序号贴着内容)、关窗再启动(会话恢复)。
+
+注释写"为什么"(英文),用户可见字符串写中文。提交信息沿用现有风格:`type(scope): english summary`(`feat(titlebar): …`、`refactor(table): …`)。
+
+---
+
+## 8. 文档地图
 
 | 文件 | 用途 |
 |---|---|
-| `docs/index.md` | **权威上下文,先读** |
+| `docs/index.md` | **权威上下文,先读**:目录地图、状态不变量、引擎契约、12 个坑、改动落点、验证清单 |
 | `README.md` | 用户视角的功能、快捷键、运行手册 |
-| `docs/tauri-to-gpui-migration.md`、`docs/gpui-migration-plan.md` | 历史迁移方案,描述的是已删除的旧栈,只能当背景 |
+| `docs/design/0003_large-csv-workbench.md` | 一期 CSV 表格的设计稿与实现清单(含未做项) |
+| `docs/design/0001_*`、`0002_*` | 历史迁移方案,描述已删除的 Tauri 栈,只能当背景 |
+| `docs/design/prototype/` | 设计原型(HTML):CSV 工作台、标题栏与菜单栏合并 |

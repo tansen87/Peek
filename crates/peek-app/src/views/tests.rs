@@ -1950,6 +1950,32 @@ fn the_title_bar_holds_everything_in_one_row(cx: &mut TestAppContext) {
   teardown(&mut cx);
 }
 
+/// The title-bar close button shares the "hide to tray" path with the system
+/// close button, but its click listener already holds `&mut PeekApp`.
+/// Re-entering the entity through `Entity::update` (as `close_to_tray` does)
+/// leases it twice and panics; on Windows that panic runs inside the window
+/// procedure, aborts the process, and the window freezes for a moment before
+/// disappearing. The path must instead take the listener's `&mut self`.
+#[gpui_kit::test]
+fn clicking_the_close_button_hides_without_reentering_the_app(cx: &mut TestAppContext) {
+  let (app, mut cx) = boot(cx);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  cx.update(|window, cx| window.click("win-close", cx));
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  let notes = cx.update(|window, cx| window.notifications(cx).len());
+  assert_eq!(notes, 1, "closing hides to the tray and says so once");
+  app.update(&mut cx, |app, _| {
+    assert!(app.tabs.is_empty(), "closing the window must not quit the app");
+  });
+  teardown(&mut cx);
+}
+
 /// The table menu holds the presentation and the delimiter: it opens under its
 /// trigger, sits over the grid, and choosing an entry re-splits the table.
 #[gpui_kit::test]

@@ -61,15 +61,37 @@ pub fn boot(handle: AnyWindowHandle, view: Entity<PeekApp>, cx: &mut App) {
 
 /// Remember the workspace and hide the window instead of quitting.
 ///
-/// This is what the system close button does, and the title bar's own close
-/// button calls it too: on Windows the caption hitbox arrives through
-/// `on_window_should_close`, on a platform that does not route non-client hit
-/// tests the click lands on the button instead, so exactly one of the two runs.
+/// Used by the system close button: Windows delivers it through
+/// `on_window_should_close`, where no `&mut PeekApp` is held.
 pub fn close_to_tray(view: &Entity<PeekApp>, window: &mut Window, cx: &mut App) {
+  let _ = view.update(cx, |app, cx| close_to_tray_from(app, window, cx));
+}
+
+/// Close-to-tray for a view listener that already holds `&mut PeekApp`.
+///
+/// [`close_to_tray`] re-enters the entity through `Entity::update`; doing that
+/// from the view's own listener leases `PeekApp` twice and panics (AGENTS §4.9),
+/// which aborted the process when the title-bar close button was clicked. The
+/// listener hands its `&mut self` over instead.
+///
+/// Windows also routes the same click through `on_window_should_close`, so the
+/// second call finds the window already hidden and stops there: one save, one
+/// notification.
+pub fn close_to_tray_from(app: &mut PeekApp, window: &mut Window, cx: &mut App) {
+  // The second invocation (Windows also sends WM_CLOSE) finds the window
+  // already hidden; nothing left to save or announce.
+  if !window.is_visible() {
+    return;
+  }
   // Hiding is the last moment the app is guaranteed a frame; remember the
   // workspace before the window goes away.
-  let _ = view.update(cx, |app, _| app.save_session_now());
-  window::hide_window(window);
+  app.save_session_now();
+  // The headless test platform has no Win32 handle (and `minimize` is
+  // unimplemented there); `save_session_now` skips itself under `cfg!(test)`
+  // for the same reason.
+  if !cfg!(test) {
+    window::hide_window(window);
+  }
   window.push_notification(
     Notification::info("Peek 仍在后台运行，可从托盘图标恢复"),
     cx,

@@ -20,7 +20,7 @@ Peek 是一个 Windows 桌面大文件文本查看器(GB 级日志),单个 GPUI 
 - 语言/框架:Rust edition 2024,**gpui-kit 0.11**(内部锁 `gpui-pre 0.3.14`)+ gpui-component 组件
 - `rust-version = 1.91`;工作区 `resolver = "2"`
 - 只有 Windows 实测过.macOS / Linux 有代码分支但**未验证**
-- 无 CI、无 `build.rs`、无安装器、无 `cargo-packager`
+- 无 CI、无安装器、无 `cargo-packager`(`build.rs` 有,只用于嵌图标,见 §3)
 
 ---
 
@@ -44,7 +44,7 @@ Peek 是一个 Windows 桌面大文件文本查看器(GB 级日志),单个 GPUI 
 ```
 Cargo.toml                  workspace 成员 + 全局 profile(只为 GPUI 渲染栈开 opt-level=3)
 Cargo.lock                  已提交
-AGENTS.md                   AI 代理的入口(五条硬约束),指向本文件
+AGENTS.md                   AI 代理的入口:硬约束 + 静默失败清单 + 导航,细节指向本文件
 README.md                   用户视角的功能与快捷键;「开发」章节是运行手册
 docs/index.md               本文件
 docs/design/0001_tauri-to-gpui-migration.md, docs/design/0002_gpui-migration-plan.md
