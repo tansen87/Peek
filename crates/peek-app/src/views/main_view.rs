@@ -1514,7 +1514,16 @@ impl PeekApp {
           .min_w_0()
           .h_full()
           .overflow_hidden()
-          .child(h_flex().h_full().ml(px(scroll_x)).children(headers)),
+          // The same trailing gap the rows carry, so the header's scroll
+          // width matches the cells' and the last header aligns with its
+          // column at the right edge.
+          .child(
+            h_flex()
+              .h_full()
+              .ml(px(scroll_x))
+              .pr(Scrollbar::width())
+              .children(headers),
+          ),
       )
       .into_any_element()
   }
@@ -1529,7 +1538,13 @@ impl PeekApp {
     let numeric = table.numeric.clone();
     let delimiter = table.delimiter;
     let selection = table.selection;
-    let total_width: f32 = widths.iter().sum();
+    // A trailing gap the width of the vertical scrollbar. The scrollbar is an
+    // overlay on the table's right edge; without the gap the horizontal range
+    // ends with the last column's right edge still under the track. Putting it
+    // in the content (rather than insetting the viewport) keeps the scrollbar's
+    // own viewport equal to the list's, so dragging the bar to the end really
+    // reaches the last column.
+    let total_width: f32 = widths.iter().sum::<f32>() + f32::from(Scrollbar::width());
 
     let mono = cx.theme().mono_font_family.clone();
     let mono_size = cx.theme().mono_font_size;

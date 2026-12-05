@@ -1774,6 +1774,51 @@ fn the_frozen_header_follows_the_columns_sideways(cx: &mut TestAppContext) {
   teardown(&mut cx);
 }
 
+/// The vertical scrollbar is an overlay pinned to the right edge, so the table
+/// content carries a trailing gap its width. Without that gap the horizontal
+/// offset tops out when the last column's right edge is still under the track,
+/// and its rightmost characters can never be read.
+#[gpui_kit::test]
+fn the_last_table_column_scrolls_clear_of_the_scrollbar(cx: &mut TestAppContext) {
+  use gpui_kit::component::scroll::Scrollbar;
+
+  let dir = temp_dir();
+  let path = dir.path().join("tail.csv");
+  wide_csv(&path, 20);
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  // Far past the end: the list clamps the offset to its maximum.
+  scroll_table(&app, &mut cx, -100_000., 0.);
+
+  let last_col = 5usize; // id, alpha, beta, gamma, delta, epsilon
+  let header = cx
+    .update(|window, _| {
+      window
+        .try_find(("th", last_col))
+        .map(|element| element.bounds())
+    })
+    .expect("the last header is laid out");
+  let cell = cx
+    .update(|window, _| {
+      window
+        .try_find(("cell", 1024 + last_col as u64))
+        .map(|element| element.bounds())
+    })
+    .expect("the last cell of the first data row is laid out");
+
+  let limit = px(960.) - Scrollbar::width();
+  assert!(
+    header.right() <= limit,
+    "the last header must clear the scrollbar: {header:?} vs {limit:?}"
+  );
+  assert!(
+    cell.right() <= limit,
+    "the last column must clear the scrollbar: {cell:?} vs {limit:?}"
+  );
+  teardown(&mut cx);
+}
+
 /// Whether a quad painted at `element`'s own origin is filled with `colour`.
 ///
 /// The wash is a background, so a state assertion cannot see it: the selected
