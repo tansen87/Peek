@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 
 use crate::app::{Panel, PeekApp, TitleMenu};
-use crate::views::main_view::TITLE_BAR_HEIGHT;
+use crate::views::main_view::{GUTTER_WIDTH, TITLE_BAR_HEIGHT};
 use gpui_kit::assets::IconName as UiIcon;
 
 /// Build the window the way the application does.
@@ -552,12 +552,15 @@ fn painted_row_background(
   // `painted_quads` is in device pixels; the layout bounds are logical ones.
   let scale = window.scale_factor();
   let top = f32::from(row.origin.y) * scale;
+  let left = f32::from(row.origin.x) * scale;
   let width = f32::from(row.size.width) * scale;
-  window
-    .painted_quads()
+  let painted = window.painted_quads();
+  painted
     .iter()
     .filter(|quad| {
-      (quad.bounds.origin.y.0 - top).abs() < 0.5 && quad.bounds.size.width.0 >= width - 1.
+      (quad.bounds.origin.y.0 - top).abs() < 0.5
+        && (quad.bounds.origin.x.0 - left).abs() < 1.
+        && quad.bounds.size.width.0 >= width - 1.
     })
     .map(|quad| quad.background)
     .next_back()
@@ -1151,6 +1154,67 @@ fn the_grid_scrolls_sideways_over_the_widest_line(cx: &mut TestAppContext) {
     let max = app.scroll.0.borrow().base_handle.max_offset();
     assert_eq!(max.x, px(0.), "nothing to scroll sideways: {max:?}");
   });
+  teardown(&mut cx);
+}
+
+/// The text view's numbers are a frozen gutter: scrolling the lines sideways
+/// must move the text under it, not carry the numbers off the left edge.
+#[gpui_kit::test]
+fn the_text_gutter_stays_put_when_the_lines_scroll_sideways(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("frozen.txt");
+  {
+    use std::io::Write as _;
+    let filler: String = std::iter::repeat_n("abcdefghij", 30).collect();
+    let mut file = std::fs::File::create(&path).unwrap();
+    writeln!(file, "first line {filler}").unwrap();
+    writeln!(file, "second line {filler}").unwrap();
+  }
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  let gutter_before = cx.update(|window, _| window.find(("gutter", 1usize)).bounds());
+  let text_before = cx.update(|window, _| window.find(("line-text", 1usize)).bounds());
+
+  app.update(&mut cx, |app, cx| {
+    app.scroll
+      .0
+      .borrow()
+      .base_handle
+      .set_offset(gpui_kit::point(px(-200.), px(0.)));
+    cx.notify();
+  });
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  let gutter_after = cx.update(|window, _| window.find(("gutter", 1usize)).bounds());
+  let text_after = cx.update(|window, _| window.find(("line-text", 1usize)).bounds());
+  assert_eq!(gutter_before.size.width, px(GUTTER_WIDTH));
+  assert!(
+    text_before.origin.x >= px(GUTTER_WIDTH),
+    "the text starts to the right of the gutter: {text_before:?}"
+  );
+  assert!(
+    gutter_after.origin.x <= px(1.),
+    "the number column must stay at the left edge: {gutter_after:?}"
+  );
+  assert_eq!(
+    gutter_after.origin.x, gutter_before.origin.x,
+    "scrolling sideways must not move the gutter"
+  );
+  assert!(
+    text_after.origin.x < px(GUTTER_WIDTH),
+    "the text must slide under the frozen gutter: {text_after:?}"
+  );
+  assert!(
+    text_after.origin.x < text_before.origin.x - px(100.),
+    "the text itself must scroll: {text_before:?} -> {text_after:?}"
+  );
   teardown(&mut cx);
 }
 

@@ -1190,6 +1190,36 @@ impl PeekApp {
   fn grid_area(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
     let grid = self.line_grid(window, cx);
     let handle = self.scroll.0.borrow().base_handle.clone();
+    let empty = self.list_len() == 0;
+
+    // The gutter sits outside the horizontally scrolling list, and the frozen
+    // overlay below paints the numbers at a fixed x. The scrollbar's hitbox is
+    // the whole area (it includes that gutter strip), so its content size is
+    // widened by the gutter; otherwise the bar tops out a gutter-width short,
+    // exactly the way the table's bar did.
+    let content = handle.max_offset();
+    let bounds = handle.bounds().size;
+    let scroll_size = size(
+      content.x + bounds.width + px(GUTTER_WIDTH),
+      content.y + bounds.height,
+    );
+    let body = if empty {
+      grid
+    } else {
+      div()
+        .relative()
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .child(
+          h_flex()
+            .size_full()
+            .child(div().w(px(GUTTER_WIDTH)).h_full().flex_shrink_0())
+            .child(div().flex_1().min_w_0().h_full().child(grid)),
+        )
+        .child(self.text_gutter(cx))
+        .into_any_element()
+    };
 
     v_flex()
       .w_full()
@@ -1203,12 +1233,117 @@ impl PeekApp {
           this.focus_handle.focus(window, cx);
         }),
       )
-      .child(grid)
+      .child(body)
       // Always, not on-scroll: an auto-hiding bar is invisible at rest, which
       // reads exactly like "this view has no scrollbars" to someone who has not
       // scrolled yet — the complaint that produced this.
-      .child(Scrollbar::vertical(&handle).viewport_from_layout().mode(ScrollbarMode::Always))
-      .child(Scrollbar::horizontal(&handle).viewport_from_layout().mode(ScrollbarMode::Always))
+      .child(
+        Scrollbar::vertical(&handle)
+          .scroll_size(scroll_size)
+          .viewport_from_layout()
+          .mode(ScrollbarMode::Always),
+      )
+      .child(
+        Scrollbar::horizontal(&handle)
+          .scroll_size(scroll_size)
+          .viewport_from_layout()
+          .mode(ScrollbarMode::Always),
+      )
+      .into_any_element()
+  }
+
+  /// The text view's row numbers, frozen at the left edge while the lines
+  /// scroll sideways. Mirrors [`Self::table_gutter`] but without the table's
+  /// hidden header line.
+  fn text_gutter(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    let total = self.list_len();
+    let handle = self.scroll.0.borrow().base_handle.clone();
+    let scroll_top = f32::from((-handle.offset().y).max(px(0.)));
+    let rows_scrolled = scroll_top / ROW_HEIGHT;
+    let first = rows_scrolled.floor() as usize;
+    let frac = scroll_top - first as f32 * ROW_HEIGHT;
+    let visible =
+      (((f32::from(handle.bounds().size.height) / ROW_HEIGHT).ceil() as usize) + 2).max(60);
+    let marks = self
+      .active_tab()
+      .map(|tab| tab.marks.clone())
+      .unwrap_or_default();
+    let picked = self.selected_row;
+    let matched: std::collections::HashSet<usize> =
+      self.matches.iter().map(|m| m.line_number).collect();
+
+    let gutter_bg = theme::gutter(cx);
+    let muted = cx.theme().muted_foreground;
+    let hit_color = theme::match_wash(cx);
+    let accent = cx.theme().warning;
+    let hairline = theme::hairline(cx);
+    let mono = cx.theme().mono_font_family.clone();
+    let mono_size = cx.theme().mono_font_size;
+    let picked_wash = theme::selection_wash(cx);
+
+    let rows = (0..visible)
+      .filter_map(|index| {
+        let list_ix = first + index;
+        if list_ix >= total {
+          return None;
+        }
+        let line = self.line_number_at(list_ix).unwrap_or(list_ix + 1);
+        let is_hit = matched.contains(&line);
+        let marked = marks.binary_search(&line).is_ok();
+        let is_picked = picked == Some(list_ix);
+        Some(
+          h_flex()
+            .id(("gutter", list_ix))
+            .test_support()
+            .h(px(ROW_HEIGHT))
+            .w_full()
+            .items_center()
+            .when(is_picked, |this| this.bg(picked_wash))
+            .when(!is_picked, |this| this.bg(gutter_bg))
+            .border_r_1()
+            .border_color(hairline)
+            .on_click(cx.listener(move |this, _, _, cx| {
+              this.selected_row = Some(list_ix);
+              cx.notify();
+            }))
+            .child(
+              div()
+                .w(px(MARK_LANE))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(marked, |this| {
+                  this.child(div().w(px(2.)).h(px(12.)).bg(accent))
+                }),
+            )
+            .child(
+              div()
+                .flex_1()
+                .pr_3()
+                .text_right()
+                .font_family(mono.clone())
+                .text_size(mono_size)
+                .text_color(if is_hit { hit_color } else { muted })
+                .child(SharedString::from(line.to_string())),
+            )
+            .into_any_element(),
+        )
+      })
+      .collect::<Vec<_>>();
+
+    div()
+      .absolute()
+      .left(px(0.))
+      .top(px(0.))
+      .h_full()
+      .w(px(GUTTER_WIDTH))
+      // An opaque base: the rows paint their own fills, but the strip must not
+      // let the scrolled text show through if a row is narrower than the lane.
+      .bg(gutter_bg)
+      .overflow_hidden()
+      .child(v_flex().w_full().mt(px(-frac)).children(rows))
       .into_any_element()
   }
 
@@ -1227,18 +1362,10 @@ impl PeekApp {
     // question the grid has to answer.
     let focus_bg = cx.theme().warning;
     let focus_fg = cx.theme().warning_foreground;
-    let gutter_bg = theme::gutter(cx);
-    let gutter_fg = cx.theme().muted_foreground;
     let code_fg = cx.theme().foreground;
-    let hairline = theme::hairline(cx);
     let mono = cx.theme().mono_font_family.clone();
     let mono_size = cx.theme().mono_font_size;
     let row_hover = cx.theme().list_hover;
-    let mark_color = cx.theme().warning;
-    let marks = self
-      .active_tab()
-      .map(|tab| tab.marks.clone())
-      .unwrap_or_default();
 
     let query = self.query.read(cx).value().to_string();
     let matcher = crate::actions::Matcher::new(&query, self.use_regex, self.case_sensitive).ok();
@@ -1299,7 +1426,6 @@ impl PeekApp {
             };
 
             let picked = selected_row == Some(ix);
-            let marked = marks.binary_search(&line_number).is_ok();
 
             h_flex()
               .id(("row", ix))
@@ -1314,49 +1440,6 @@ impl PeekApp {
               .hover(move |this| {
                 if picked { this } else { this.bg(row_hover) }
               })
-              .child(
-                h_flex()
-                  .id(("gutter", ix))
-                  .test_support()
-                  // The number is the line's handle: clicking it selects the
-                  // whole line, the way a text editor's gutter does. The text
-                  // column clears that pick, because a drag there selects a
-                  // precise range instead — see the mouse-down below.
-                  .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected_row = Some(ix);
-                    cx.notify();
-                  }))
-                  .w(px(GUTTER_WIDTH))
-                  .h(px(ROW_HEIGHT))
-                  .items_center()
-                  // The grab-handle column keeps its own surface at rest; on a
-                  // picked row it steps aside so the wash runs unbroken from the
-                  // number to the text.
-                  .when(!picked, |this| this.bg(gutter_bg))
-                  .border_r_1()
-                  .border_color(hairline)
-                  .child(
-                    div()
-                      .w(px(MARK_LANE))
-                      .h_full()
-                      .flex()
-                      .items_center()
-                      .justify_center()
-                      .when(marked, |this| {
-                        this.child(div().w(px(2.)).h(px(12.)).bg(mark_color))
-                      }),
-                  )
-                  .child(
-                    div()
-                      .flex_1()
-                      .pr_3()
-                      .text_right()
-                      .font_family(mono.clone())
-                      .text_size(mono_size)
-                      .text_color(if is_hit { wash } else { gutter_fg })
-                      .child(SharedString::from(line_number.to_string())),
-                  ),
-              )
               .child(
                 div()
                   .id(("line-text", ix))
@@ -1411,6 +1494,17 @@ impl PeekApp {
   fn table_area(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
     let header = self.table_header(cx);
     let handle = self.scroll.0.borrow().base_handle.clone();
+    // The scrollbars are laid over the whole table area, but the list sits to
+    // the right of the 80px gutter and below the header. Their own viewport is
+    // therefore larger than the list's by exactly those two strips; without
+    // compensation the bars top out that much short and the last column can
+    // never be dragged fully into view.
+    let content = handle.max_offset();
+    let bounds = handle.bounds().size;
+    let scroll_size = size(
+      content.x + bounds.width + px(GUTTER_WIDTH),
+      content.y + bounds.height + px(RESULTS_HEADER),
+    );
 
     v_flex()
       .w_full()
@@ -1445,8 +1539,18 @@ impl PeekApp {
           )
           .child(self.table_gutter(cx)),
       )
-      .child(Scrollbar::vertical(&handle).viewport_from_layout().mode(ScrollbarMode::Always))
-      .child(Scrollbar::horizontal(&handle).viewport_from_layout().mode(ScrollbarMode::Always))
+      .child(
+        Scrollbar::vertical(&handle)
+          .scroll_size(scroll_size)
+          .viewport_from_layout()
+          .mode(ScrollbarMode::Always),
+      )
+      .child(
+        Scrollbar::horizontal(&handle)
+          .scroll_size(scroll_size)
+          .viewport_from_layout()
+          .mode(ScrollbarMode::Always),
+      )
       .into_any_element()
   }
 

@@ -329,7 +329,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 - **替换只有「全部替换」**(`replace_text` 固定 `replace_all = true`),所以替换行里同样没有范围选择;`use_regex` 与「区分大小写」都真正生效.
 - **替换是逐行匹配的**:`perform_streaming_replace` 用 `reader.lines()`,正则**不能跨行**(与搜索的命中单位一致).替换串在正则模式下支持 `$1` / `${name}` 引用分组,字面模式不动 `$`.正则写错时错误从 `InvalidInput` 冒到状态栏「替换失败: …」.计数是"被改动的行数",不是命中次数.
 - **单击行号=选中整行,Ctrl+C 复制这一行**;单击正文是清空选区,正文里的整行复制用三击或从左拖到右.行号与"当前命中"的实心块是两套含义(前者 35% 洗色,后者实心),别把它们的底色对调.
-- 横向滚动会带着行号列一起左移(文本模式;`uniform_list` 只有一个滚动面,行号是行的一部分).**表格模式已用冻结的行号覆盖层解决**,文本模式仍会左移.
+- 两种模式的行号都已冻结:表格用 `table_gutter`,文本用 `text_gutter`,行号不再随横向滚动左移.新增滚动容器时注意滚动条 hitbox 比列表视口大(行号槽 80px / 表头 28px),必须用 `Scrollbar::scroll_size` 补偿,否则拖到头仍差一截.
 - **筛选是列条件的 AND**,只支持 `列名:值` / `列名=值` / `-列名:值`;没有布尔表达式,不跨行.结果上限 200 万行,UTF-16 暂不支持.引号内换行仍按物理行处理(按记录解析未做).
 - Windows 10 上为了去掉强调色描边,窗口关掉了 DWM 非客户区渲染,**因此没有系统投影**(Win11 走 `DWMWA_BORDER_COLOR`,投影保留).
 - **会话文件**在 `%APPDATA%\peek\session`,只恢复"上次活动的标签"的位置/书签/视图模式;其它标签重新打开时从顶部开始.测试下(`cfg!(test)`)不读写该文件.
@@ -340,10 +340,11 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 ## 13. 改完之后的验证清单
 
 ```bash
-cargo test -p peek            # 102 项,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
+cargo test -p peek            # 103 项,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
 cargo check -p peek --bins    # 只有一个来自 Windows 增量锁文件的环境噪音警告,不应有别的
 cargo run -p peek -- <一个 20 行内的文件>   # 短文件路径:CPU 应立刻归零
 cargo run -p peek -- <一个 GB 级文件>       # 滚到末尾、跳行、搜索、替换
+cargo run -p peek -- <超长行文件>          # 横向滚动:行号必须固定,正文在行号右侧被裁切
 cargo run -p peek -- <一个 .csv>            # 表头/列宽、框选 Ctrl+C 贴表格、Alt+M 书签、Ctrl+L 筛选;
                                             # 再纵向滚几格(序号必须贴着内容)、拖横向条(表头必须跟着列左移)
 cargo run -p peek                          # 关窗再启动:应恢复上次的文件、位置、书签与视图

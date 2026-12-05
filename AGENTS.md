@@ -4,7 +4,7 @@
 
 本文件只写两件事:不知道就会出事 / 会白跑一遍的硬约束,以及"想改 X 该读哪"。冲突时以 `docs/index.md` 为准——它是权威上下文,本文件是它的门禁摘要。
 
-> 最后校验:2026-12-05。`cargo test -p peek` = 102 个 lib 测试 + 1 个集成测试(`crates/peek-app/tests/probe_min.rs`),约 0.5s 全绿。
+> 最后校验:2026-12-05。`cargo test -p peek` = 103 个 lib 测试 + 1 个集成测试(`crates/peek-app/tests/probe_min.rs`),约 0.5s 全绿。
 
 ---
 
@@ -26,7 +26,7 @@
 ```bash
 cargo run -p peek                        # 空窗口
 cargo run -p peek -- "D:\logs\big.log"   # 顺带打开一个文件
-cargo test -p peek                       # 102 + 1 项,约 0.5s;卡住 = 又 livelock 了
+cargo test -p peek                       # 103 + 1 项,约 0.5s;卡住 = 又 livelock 了
 cargo test -p peek --lib ensure_range    # 单个用例按名字过滤
 cargo check -p peek --bins               # 只应有一条 Windows 增量锁文件的环境噪音警告
 RUST_LOG=peek=debug cargo run -p peek    # 开日志
@@ -94,7 +94,8 @@ RUST_LOG=peek=debug cargo run -p peek    # 开日志
 | `Esc` 关不掉面板 | `InputState` 自己的 `escape` 绑定优先级高于作用域绑定 | 在容器上 `on_key_down` 先截 + `stop_propagation()`;打开下拉时把焦点还给 `focus_handle` |
 | 勾选框点了没反应 / 永远显示不勾 | 对话框 builder 捕获了 `open()` 那一刻的 `bool` 快照 | 每帧 `weak.upgrade()?.read(cx)` 读实时值 |
 | 选完分隔符,下面那格像被 hover | 透明 scrim 不加 `.occlude()`,点击穿透到网格 | scrim 加 `.occlude()` |
-| 表格最右列被竖向滚动条盖住,横向滚到头也读不全 | 竖向滚动条是右缘 overlay,列表内容宽度没算它 | 把 `Scrollbar::width()` 加进**内容尾部**(行宽 + 表头右 padding),不要缩窄列表视口——竖向滚动条按自身 100% 布局算视口,缩窄列表会让它拖到头仍差 16px;`the_last_table_column_scrolls_clear_of_the_scrollbar` 钉住 |
+| 表格最右列被竖向滚动条盖住,或横向条拖到头仍差一截 | ①竖向滚动条是右缘 overlay,内容没留它;②滚动条 hitbox 是整块表格区域,比列表视口多出行号槽/表头 | 内容尾部留 `Scrollbar::width()`(行宽 + 表头右 padding);并给表格滚动条 `.scroll_size(content + 行号槽/表头)` 补偿,否则拖到头仍差 80/28px;`the_last_table_column_scrolls_clear_of_the_scrollbar` 钉住 |
+| 文本模式横滚把行号一起带走了 | 行号原本是 `uniform_list` 行的一部分,只有一个横向滚动面 | 行号由固定的 `text_gutter` 覆盖层画(列表左侧留 80px 空槽);不要放回行内;`the_text_gutter_stays_put_when_the_lines_scroll_sideways` 钉住 |
 
 ---
 
@@ -110,7 +111,7 @@ RUST_LOG=peek=debug cargo run -p peek    # 开日志
 ## 7. 改完
 
 ```bash
-cargo test -p peek           # 102 + 1 项全绿,约 0.5s;挂住或超时就是又 livelock 了
+cargo test -p peek           # 103 + 1 项全绿,约 0.5s;挂住或超时就是又 livelock 了
 cargo check -p peek --bins   # 除 Windows 增量锁文件噪音外不应有警告
 ```
 
