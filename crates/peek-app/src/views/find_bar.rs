@@ -149,7 +149,13 @@ impl PeekApp {
       _ => {
         let total = self.total_matches;
         let current = self.current_match;
-        let count: SharedString = if total == 0 {
+        // `total` is zero while the scan is still out, so "无匹配" there would
+        // claim a result the engine has not produced yet — and the status bar
+        // says "查找中" in the same frame. Say the same thing in both places.
+        let scanning = self.searching;
+        let count: SharedString = if scanning {
+          "查找中".into()
+        } else if total == 0 {
           if self.query.read(cx).value().is_empty() {
             SharedString::default()
           } else {
@@ -158,7 +164,11 @@ impl PeekApp {
         } else {
           format!("{} / {total}", (current + 1).min(total)).into()
         };
-        let count_color = if total == 0 { cx.theme().danger } else { muted };
+        let count_color = if total == 0 && !scanning {
+          cx.theme().danger
+        } else {
+          muted
+        };
 
         h_flex()
           .h(px(BAR_HEIGHT))

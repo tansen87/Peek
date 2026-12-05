@@ -1,0 +1,892 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Peek 查找耗时 · 状态栏</title>
+<style>
+  /* Tokens mirror crates/peek-app/src/theme.rs: warm paper, ink neutrals, one
+     amber accent. The timing number introduces no new colour at all — it is
+     muted_foreground and the mono face, the same as every other reading in the
+     status bar. */
+  :root {
+    --base:#fdfcfa; --sunken:#f7f5f1; --hover:#efece6; --active:#e3ded6;
+    --text:#141311; --muted:#6e675c; --faint:#9a9388;
+    --hairline:rgba(20,19,17,.08); --border:#d2ccc1; --col-line:rgba(20,19,17,.06);
+    --accent:#b45d00; --accent-fg:#fdfcfa;
+    --danger:#a83d2e; --success:#4a773c; --info:#3f667c;
+    --sel:rgba(180,93,0,.16); --line-wash:rgba(180,93,0,.10);
+    --backdrop:#e8e4dc; --shadow:0 22px 56px rgba(20,19,17,.18);
+    --mono:"Cascadia Mono",Consolas,"JetBrains Mono",monospace;
+    --ui:"Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;
+  }
+  body[data-theme="dark"] {
+    --base:#141311; --sunken:#1b1916; --hover:#22201c; --active:#2a2722;
+    --text:#ece8e1; --muted:#9a9388; --faint:#6b655c;
+    --hairline:rgba(236,232,225,.10); --border:#2a2722; --col-line:rgba(236,232,225,.07);
+    --accent:#e89b3c; --accent-fg:#141311;
+    --danger:#c95a4a; --success:#6e9e5c; --info:#7fa3b8;
+    --sel:rgba(232,155,60,.18); --line-wash:rgba(232,155,60,.10);
+    --backdrop:#26231f; --shadow:0 22px 56px rgba(0,0,0,.45);
+  }
+
+  * { box-sizing:border-box; }
+  html, body { margin:0; }
+  body { background:var(--backdrop); font-family:var(--ui); color:var(--text);
+         -webkit-font-smoothing:antialiased; }
+  svg { flex:none; display:block; }
+  button { appearance:none; border:0; background:transparent; color:inherit; font:inherit;
+           padding:0; cursor:pointer; }
+  button:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+  .grow { flex:1; }
+
+  /* ---------- page ---------- */
+  .page { max-width:1400px; margin:0 auto; padding:32px 32px 72px; }
+  .eyebrow { font:10.5px/1 var(--mono); color:var(--faint); }
+  .head h1 { margin:10px 0 0; font-size:19px; font-weight:600; letter-spacing:-.005em; }
+  .head .sub { margin:10px 0 0; max-width:800px; font-size:12.5px; line-height:1.8; color:var(--muted); }
+  .head .sub b { color:var(--text); font-weight:500; }
+
+  .controls { display:flex; flex-wrap:wrap; align-items:center; gap:4px; margin:22px 0 6px;
+              font-size:12px; color:var(--muted); }
+  .controls .cl { font-size:11px; color:var(--faint); margin-right:4px; }
+  .controls button { font-size:12px; padding:4px 9px; border-radius:4px; color:var(--muted); }
+  .controls button:hover { background:var(--hover); color:var(--text); }
+  .controls button[aria-pressed="true"] { color:var(--text); box-shadow:inset 0 -1.5px 0 var(--accent); }
+  .controls .sep { width:1px; height:14px; background:var(--border); margin:0 10px; }
+  .controls .hint { margin-left:auto; font-size:10.5px; color:var(--faint); }
+
+  h2 { margin:44px 0 14px; font-size:12px; font-weight:500; color:var(--muted); }
+  h2 .n { font-family:var(--mono); color:var(--faint); margin-right:8px; }
+  .lead { margin:-6px 0 16px; font-size:11.5px; line-height:1.75; color:var(--faint); max-width:840px; }
+  .lead b { color:var(--muted); font-weight:500; }
+
+  /* ---------- window chrome ---------- */
+  .window { width:1280px; max-width:100%; height:600px; align-self:center; flex:none;
+            background:var(--base); border-radius:8px; box-shadow:var(--shadow);
+            border:1px solid var(--hairline); overflow:hidden; display:flex; flex-direction:column; }
+  .window.flat { width:100%; height:auto; border-radius:6px; box-shadow:none; align-self:stretch; }
+
+  .tbar { height:36px; flex:none; display:flex; align-items:stretch; background:var(--sunken);
+          border-bottom:1px solid var(--hairline); }
+  .acts { display:flex; align-items:center; gap:2px; flex:none; padding:0 4px 0 8px; }
+  .tb { width:28px; height:28px; border-radius:4px; display:grid; place-items:center;
+        color:var(--muted); }
+  .tb:hover { background:var(--hover); color:var(--text); }
+  .tb.on { background:var(--active); color:var(--text); }
+  .ident { flex:1; min-width:0; display:flex; align-items:center; justify-content:center; padding:0 10px; }
+  .path { display:flex; align-items:center; gap:4px; min-width:0; font-size:12px; white-space:nowrap;
+          overflow:hidden; }
+  .path .crumbs { min-width:0; color:var(--muted); overflow:hidden; text-overflow:ellipsis; }
+  .path .sl { color:var(--faint); font-size:11px; padding:0 3px; flex:none; }
+  .path .leaf { color:var(--text); overflow:hidden; text-overflow:ellipsis; }
+  .data { display:flex; align-items:center; gap:2px; flex:none; padding:0 6px; }
+  .sel { height:24px; padding:0 6px; border-radius:4px; display:flex; align-items:center; gap:4px;
+         color:var(--muted); font-size:11.5px; white-space:nowrap; }
+  .sel:hover { background:var(--hover); color:var(--text); }
+  .sel .v { font-family:var(--mono); font-size:11.5px; color:var(--text); }
+  .win { display:flex; flex:none; }
+  .winbtn { width:46px; align-self:stretch; display:grid; place-items:center; color:var(--muted); }
+  .winbtn:hover { background:var(--hover); color:var(--text); }
+  .winbtn.close:hover { background:var(--danger); color:#fff; }
+
+  .tabs { height:32px; flex:none; display:flex; background:var(--sunken);
+          border-bottom:1px solid var(--hairline); padding-left:8px; }
+  .tab { display:flex; align-items:center; gap:8px; padding:0 8px 0 12px; font-size:12px;
+         color:var(--muted); position:relative; }
+  .tab.active { background:var(--base); color:var(--text); }
+  .tab.active::after { content:""; position:absolute; left:0; right:0; bottom:-1px; height:2px;
+                       background:var(--accent); }
+  .tab .x { width:18px; height:18px; border-radius:3px; display:grid; place-items:center; color:var(--faint); }
+
+  /* ---------- find strip: unchanged, and it stays that way ---------- */
+  .barbox { flex:none; background:var(--sunken); border-bottom:1px solid var(--hairline); }
+  .fbar { height:40px; display:flex; align-items:center; gap:8px; padding:0 12px; font-size:12px; }
+  .fbtn { width:24px; height:24px; border-radius:4px; display:grid; place-items:center;
+          color:var(--muted); flex:none; }
+  .fbtn:hover:not(:disabled) { background:var(--hover); color:var(--text); }
+  .fbtn:disabled { color:var(--faint); opacity:.45; cursor:default; }
+  .ffield { width:300px; min-width:120px; flex-shrink:1; height:28px; background:var(--base);
+            border:1px solid var(--border); border-radius:4px; display:flex; align-items:center;
+            padding:0 8px; }
+  .ffield:focus-within { border-color:var(--accent); }
+  .ffield input { flex:1; min-width:0; border:0; background:transparent; outline:none;
+                  font:12px/1 var(--ui); color:var(--text); }
+  .ffield.static { font:12px/1 var(--ui); color:var(--text); white-space:nowrap; overflow:hidden; }
+  .fcount { flex:none; min-width:72px; font:11.5px/1 var(--mono); font-variant-numeric:tabular-nums;
+            color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .fcount.danger { color:var(--danger); }
+  .ftoggle { width:24px; height:20px; border-radius:4px; flex:none; display:grid; place-items:center;
+             font:11px/1 var(--mono); color:var(--muted); }
+  .ftoggle:hover { background:var(--hover); color:var(--text); }
+  .ftoggle.on { background:var(--line-wash); color:var(--accent); }
+  .fhint { font-size:11px; color:var(--faint); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+  /* ---------- grid ---------- */
+  .grid { flex:1; min-height:0; overflow:hidden; background:var(--base); }
+  .gline { height:24px; display:flex; align-items:center; font:12px/24px var(--mono); white-space:pre; }
+  .gut2 { width:88px; height:100%; flex:none; display:flex; align-items:center;
+          justify-content:flex-end; gap:6px; padding-right:10px; background:var(--sunken);
+          border-right:1px solid var(--hairline); color:var(--faint); font-size:11px; }
+  .gut2 .mk { width:2px; height:12px; border-radius:1px; background:transparent; flex:none; }
+  .gut2 .mk.on { background:var(--accent); }
+  .gtext { flex:1; min-width:0; padding:0 12px; overflow:hidden; white-space:pre; }
+  .gtext .lvl { display:inline-block; width:38px; }
+  .gtext .lvl.info { color:var(--muted); }
+  .gtext .lvl.warn { color:var(--accent); }
+  .gtext .lvl.error { color:var(--danger); }
+  .gtext .src { display:inline-block; width:64px; color:var(--info); }
+  .gtext mark { background:var(--line-wash); color:inherit; border-radius:2px; }
+  .gtext mark.cur { background:var(--accent); color:var(--accent-fg); }
+
+  /* ---------- status bar: the feature ---------- */
+  .status { height:28px; flex:none; display:flex; align-items:center; gap:16px; padding:0 12px;
+            background:var(--sunken); border-top:1px solid var(--hairline); color:var(--muted);
+            font:11px/1 var(--ui); white-space:nowrap; overflow:hidden; }
+  .status .mono { font-family:var(--mono); font-size:11px; font-variant-numeric:tabular-nums; }
+  .status .msg { color:var(--muted); overflow:hidden; text-overflow:ellipsis; }
+  /* The figure is the only thing that changes, so it is the only thing that gets
+     a face of its own: mono, tabular, one step darker than the sentence it ends. */
+  .status .timing { font-family:var(--mono); font-size:11px; font-variant-numeric:tabular-nums;
+                    color:var(--text); margin-left:2px; }
+  /* While a scan runs the figure is the only live thing on screen, so it keeps
+     full strength rather than fading; "查找中" already says what is happening. */
+  .status .timing.live { color:var(--muted); }
+  .status .timing.danger { color:var(--danger); }
+  /* The bar's own 16px gap would read as two unrelated facts; the dot pulls the
+     pair together without a hard-coded margin on either side of it. */
+  .status .sep-dot { color:var(--faint); margin:0 -9px; }
+  .status .timing { margin-left:0; }
+
+  /* ---------- comparison ---------- */
+  .cmp { display:flex; flex-direction:column; gap:14px; }
+  .cmp-item { display:flex; flex-direction:column; gap:7px; }
+  .cmp-head { display:flex; align-items:baseline; gap:8px; font-size:11.5px; color:var(--muted); }
+  .cmp-head .tag { font-family:var(--mono); font-size:10.5px; color:var(--faint); }
+  .cmp-head .note { color:var(--faint); font-size:11px; margin-left:auto; }
+
+  /* ---------- states ---------- */
+  .gallery { display:flex; flex-direction:column; }
+  .state { border-top:1px solid var(--hairline); padding:12px 0 14px; }
+  .state:first-child { border-top:0; padding-top:0; }
+  .state-head { display:flex; align-items:baseline; gap:8px; margin-bottom:8px; }
+  .state-head .idx { font:10.5px/1 var(--mono); color:var(--faint); }
+  .state-head .name { font-size:12px; font-weight:500; color:var(--text); }
+  .state-head .desc { font-size:11px; color:var(--faint); }
+
+  /* ---------- anatomy ---------- */
+  .an { border:1px solid var(--hairline); border-radius:8px; background:var(--base); overflow:hidden; }
+  .an-figure { position:relative; padding-top:24px; }
+  .an-ticks { position:absolute; left:0; right:0; top:0; height:24px; background:var(--sunken);
+              border-bottom:1px solid var(--hairline); }
+  .an-ticks .t { position:absolute; top:0; bottom:0; display:flex; align-items:center; gap:5px;
+                 padding:0 6px; font:10px/1 var(--mono); color:var(--accent); white-space:nowrap;
+                 border-right:1px dashed rgba(180,93,0,.30); overflow:hidden; }
+  .an-ticks .t.spring { justify-content:center; color:var(--faint); border-right:0; }
+  .an-ticks .t b { margin-left:auto; font-weight:400; color:var(--faint); }
+  .an-bar .status { height:32px; }
+  .an-note { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px 24px;
+             padding:12px 14px; font-size:11.5px; line-height:1.7; color:var(--muted); }
+  .an-note b { color:var(--text); font-weight:500; }
+  .an-note code { font-family:var(--mono); font-size:10.5px; color:var(--text);
+                  background:var(--hover); padding:1px 4px; border-radius:3px; }
+
+  /* ---------- prose blocks ---------- */
+  .why { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px 32px; }
+  .why > div { font-size:12px; line-height:1.75; color:var(--muted); }
+  .why h3 { margin:0 0 6px; font-size:12px; font-weight:500; color:var(--text); }
+  .why h3 .k { font-family:var(--mono); font-size:10.5px; color:var(--faint); margin-right:6px; }
+  .why p { margin:0; }
+
+  .spec { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px 30px;
+          font-size:12px; color:var(--muted); max-width:1120px; }
+  .spec > div { display:flex; gap:10px; }
+  .spec .k { font-family:var(--mono); font-size:10.5px; color:var(--faint); white-space:nowrap;
+             min-width:84px; padding-top:1px; }
+  .spec .v { line-height:1.65; }
+  .spec code, p code { font-family:var(--mono); font-size:10.5px; color:var(--text);
+                       background:var(--hover); padding:1px 4px; border-radius:3px; }
+
+  table.fmt { width:100%; max-width:860px; border-collapse:collapse; font-size:12px; }
+  table.fmt th { text-align:left; font-weight:500; font-size:10.5px; color:var(--faint);
+                 padding:0 10px 6px; border-bottom:1px solid var(--border); }
+  table.fmt td { padding:7px 10px; border-bottom:1px solid var(--hairline); vertical-align:top;
+                 color:var(--muted); }
+  table.fmt td.mono { font-family:var(--mono); font-size:11.5px; color:var(--text);
+                      font-variant-numeric:tabular-nums; }
+  table.fmt tr:last-child td { border-bottom:0; }
+
+  pre.code { margin:8px 0 0; background:var(--sunken); border:1px solid var(--hairline);
+             border-radius:6px; padding:12px 14px; overflow:auto;
+             font:11.5px/1.7 var(--mono); color:var(--text); }
+  pre.code .c { color:var(--faint); }
+  pre.code .k { color:var(--accent); }
+  pre.code .s { color:var(--success); }
+
+  .foot { margin-top:44px; padding-top:12px; border-top:1px solid var(--hairline);
+          font-size:10.5px; color:var(--faint); display:flex; gap:16px; flex-wrap:wrap; }
+
+  @media (max-width:780px) {
+    .page { padding:20px 16px 48px; }
+    .controls .hint { display:none; }
+    .why, .spec, .an-note { grid-template-columns:1fr; }
+    .window { height:auto; min-height:520px; }
+  }
+</style>
+</head>
+<body data-theme="light">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <g id="i-open"><path d="M3 8V6a2 2 0 0 1 2-2h4l2 3h5a2 2 0 0 1 2 2v1"/><path d="M3 8h17l-2 8.2A2 2 0 0 1 16.1 18H5.9a2 2 0 0 1-2-1.6z"/></g>
+  <g id="i-search"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></g>
+  <g id="i-replace"><path d="M4 8h11l-3-3"/><path d="M15 8l-3 3"/><path d="M20 16H9l3 3"/><path d="M9 16l3-3"/></g>
+  <g id="i-goto"><path d="M12 4v11"/><path d="M7.5 10.5 12 15l4.5-4.5"/><path d="M5 20h14"/></g>
+  <g id="i-filter"><path d="M4 5h16l-6 7v6l-4 2v-8z"/></g>
+  <g id="i-bookmark"><path d="m17 20-5-3-5 3V5h10z"/></g>
+  <g id="i-moon"><path d="M12 3a6.5 6.5 0 0 0 9 9 9 9 0 1 1-9-9z"/></g>
+  <g id="i-sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></g>
+  <g id="i-x"><path d="M6 6l12 12M18 6 6 18"/></g>
+  <g id="i-min"><path d="M5 12h14"/></g>
+  <g id="i-max"><rect x="5.5" y="5.5" width="13" height="13" rx="1"/></g>
+  <g id="i-caret"><path d="m6 9 6 6 6-6"/></g>
+  <g id="i-right"><path d="m9 6 6 6-6 6"/></g>
+  <g id="i-up"><path d="m6 15 6-6 6 6"/></g>
+  <g id="i-down"><path d="m6 9 6 6 6-6"/></g>
+</defs></svg>
+
+<div class="page">
+  <header class="head">
+    <div class="eyebrow">Peek · 0004</div>
+    <h1>耗时属于计数</h1>
+    <p class="sub">
+      「1,284 处匹配」回答<b>查到了多少</b>，「632 ms」回答<b>查了多久</b>：一句话的两半。
+      状态栏左侧本来就在写前半句，耗时接上去即可，不新增控件、不留槽位、不加颜色。
+    </p>
+  </header>
+
+  <div class="controls">
+    <span class="cl">主题</span>
+    <button type="button" data-theme-btn="light" aria-pressed="true">浅色</button>
+    <button type="button" data-theme-btn="dark" aria-pressed="false">深色</button>
+    <span class="sep"></span>
+    <span class="cl">文件</span>
+    <button type="button" data-size-btn="small" aria-pressed="false">120 MB</button>
+    <button type="button" data-size-btn="mid" aria-pressed="false">1.2 GB</button>
+    <button type="button" data-size-btn="large" aria-pressed="true">4.7 GB</button>
+    <span class="sep"></span>
+    <button type="button" id="replay">重放这次查找</button>
+    <span class="hint">演示数据，扫描时长按文件规模模拟</span>
+  </div>
+
+  <h2><span class="n">01</span>两种放法</h2>
+  <p class="lead">同一段结果，只挪位置。上一条把它塞进查找行，为此要给数字留 88px 固定宽度，箭头跟着右移；下一条放进状态栏，查找行一个像素都不用动。</p>
+
+  <div class="cmp">
+    <div class="cmp-item">
+      <div class="cmp-head">
+        <span class="tag">查找条内</span>数字挤进输入行
+        <span class="note">要固定 88px 才不抖，↑↓ 被推走</span>
+      </div>
+      <div class="window flat"><div id="bar-inline"></div></div>
+    </div>
+    <div class="cmp-item">
+      <div class="cmp-head">
+        <span class="tag">状态栏</span>接在计数后面
+        <span class="note">零新增宽度，查找条逐像素不变</span>
+      </div>
+      <div class="window flat">
+        <div class="status" id="status-compare"></div>
+      </div>
+    </div>
+  </div>
+
+  <h2><span class="n">02</span>整窗</h2>
+  <p class="lead">查找条一动不动。耗时只在状态栏左侧那一条里出现，扫描时它写在「查找中」后面，落地后换成「632 ms」，读取时清空。</p>
+
+  <div class="window" id="app">
+    <div class="tbar">
+      <div class="acts">
+        <button class="tb" title="打开 · Ctrl+O" aria-label="打开"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-open"/></svg></button>
+        <button class="tb on" title="查找 · Ctrl+F" aria-label="查找"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><use href="#i-search"/></svg></button>
+        <button class="tb" title="替换 · Ctrl+H" aria-label="替换"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-replace"/></svg></button>
+        <button class="tb" title="跳到行 · Ctrl+G" aria-label="跳到行"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-goto"/></svg></button>
+        <button class="tb" title="列筛选 · Ctrl+L" aria-label="列筛选"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-filter"/></svg></button>
+        <button class="tb" title="标记这一行 · Alt+M" aria-label="标记"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-bookmark"/></svg></button>
+      </div>
+      <div class="ident">
+        <div class="path">
+          <span class="crumbs">D:/logs/2026-11</span><span class="sl">›</span>
+          <span class="leaf">gateway-2026-11-30.log</span>
+        </div>
+      </div>
+      <div class="data">
+        <button class="sel" title="编码">UTF-8 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><use href="#i-caret"/></svg></button>
+        <button class="tb" title="切换主题 · Ctrl+T" aria-label="切换主题"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><use href="#i-moon"/></svg></button>
+      </div>
+      <div class="win">
+        <button class="winbtn" aria-label="最小化"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><use href="#i-min"/></svg></button>
+        <button class="winbtn" aria-label="最大化"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2"><use href="#i-max"/></svg></button>
+        <button class="winbtn close" aria-label="关闭"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><use href="#i-x"/></svg></button>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <div class="tab active">gateway-2026-11-30.log<span class="x"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><use href="#i-x"/></svg></span></div>
+      <div class="tab">worker-2026-11-30.log<span class="x"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><use href="#i-x"/></svg></span></div>
+    </div>
+
+    <div class="barbox" id="main-bar"></div>
+    <div class="grid" id="grid"></div>
+
+    <div class="status" id="status-main"></div>
+  </div>
+
+  <h2><span class="n">03</span>六种状态</h2>
+  <p class="lead">一个状态栏位置，只换后半句。不写「耗时」二字：前半句已经说明这是查找，数字本身就是结论。</p>
+  <div class="gallery" id="gallery"></div>
+
+  <h2><span class="n">04</span>状态栏怎么分</h2>
+  <div class="an">
+    <div class="an-figure">
+      <div class="an-ticks" id="an-ticks"></div>
+      <div class="an-bar" id="an-bar"></div>
+    </div>
+    <div class="an-note">
+      <div><b>A</b> 消息位：状态栏现有的 <code>status</code>，会被选区摘要、失败信息顶替</div>
+      <div><b>B</b> 新追加的一段：<code>· 632 ms</code>，mono、tabular，比句子深一档</div>
+      <div><b>C</b> 弹簧：整条状态栏的留白，消息过长时先压这里，不压数字</div>
+      <div><b>D</b> 现有三项：行范围、文件体积、总行数，位置与今天完全一致</div>
+    </div>
+  </div>
+
+  <h2><span class="n">05</span>为什么不是别处</h2>
+  <div class="why">
+    <div>
+      <h3><span class="k">vs</span>查找条内</h3>
+      <p>耗时不是查询的一部分，它是查询的结论。放进输入行就得占固定宽度，箭头被推走 88px，还要为它加一个 a11y id 和一块悬停卡——三样东西都在补偿位置。</p>
+    </div>
+    <div>
+      <h3><span class="k">vs</span>结果面板标题</h3>
+      <p>面板可以被关掉，也可以被拖到 0 高。耗时不能在「面板关着」时消失——那时候它恰恰是唯一能说明「刚才扫描发生了什么」的信息。</p>
+    </div>
+    <div>
+      <h3><span class="k">vs</span>右下角</h3>
+      <p>那里是行范围、体积、行数，全是文件的静态属性。耗时是一次动作的测量值，和它们不同类；放进同一组会把「文件多大」和「刚才等了多久」混成一句话。</p>
+    </div>
+    <div>
+      <h3><span class="k">vs</span>贴在输入框下面</h3>
+      <p>那需要第二条 24px 的带子，只在查找时出现。查找条已经是网格上方的一条固定结构，再插一层会让每次 Ctrl+F 把内容往下推，破坏「条是 40px」这条既有约定。</p>
+    </div>
+  </div>
+
+  <h2><span class="n">06</span>状态栏怎么写</h2>
+  <table class="fmt">
+    <thead><tr><th style="width:180px">状态</th><th style="width:250px">状态栏左侧</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>未查找</td><td class="mono">—</td><td>什么都不写。状态栏回到只有选区摘要/错误信息的样子</td></tr>
+      <tr><td>扫描中</td><td class="mono">查找中 · 0.42 s</td><td>数字每 100ms 更新；读起来像一个正在走的计数器</td></tr>
+      <tr><td>完成</td><td class="mono">1,284 处匹配 · 632 ms</td><td>一句话两段：多少、多久。不写「耗时」二字</td></tr>
+      <tr><td>无匹配</td><td class="mono">整个文件没有匹配 · 1.2 s</td><td>「没有」也是一次完整的扫描，同样报时</td></tr>
+      <tr><td>正则失败</td><td class="mono" style="color:var(--danger)">查找失败：正则错误</td><td>不报耗时。没有发生扫描，报 0 ms 会误导</td></tr>
+      <tr><td>有选区 · 未开查找</td><td class="mono">已选 3 行 × 5 列 · 15 单元格</td><td>选区占位；耗时不清空——开查找就回来</td></tr>
+      <tr><td>有选区 · 正在查找</td><td class="mono">1,284 处匹配 · 632 ms</td><td>扫描中/刚搜完归查找。点过单元格不等于在选，1×1 选区不能把查找读数永久顶掉</td></tr>
+      <tr><td>有选区 · 又点了一次单元格</td><td class="mono">已选 3 行 × 5 列 · 15 单元格</td><td>跟随最新动作：再点单元格，摘要立刻拿回位置</td></tr>
+    </tbody>
+  </table>
+  <p class="lead">最后一组是这次改动唯一的取舍：状态栏左侧只有一个位置，选区和耗时都可能想用。规则是<b>谁是最新动作就给谁</b>：扫描在飞时归查找，否则上次点单元格归选区、上次打字归查找。早先写成「选区无条件优先」，在表格里等于让一次单元格点击永久压掉之后所有查找读数。</p>
+
+  <h2><span class="n">07</span>时间怎么写</h2>
+  <table class="fmt">
+    <thead><tr><th style="width:170px">阶段 / 数值</th><th style="width:150px">显示</th><th>理由</th></tr></thead>
+    <tbody>
+      <tr><td>扫描中 · &lt; 10 s</td><td class="mono">0.42 s</td><td>两位小数，100ms 刷新；看得出在动，又不像秒表</td></tr>
+      <tr><td>扫描中 · ≥ 10 s</td><td class="mono">12 s</td><td>进位到整秒，减少闪烁</td></tr>
+      <tr><td>完成 · &lt; 1 ms</td><td class="mono">&lt;1 ms</td><td>不写 0 ms：小于 1ms 是测不到，不是没花时间</td></tr>
+      <tr><td>完成 · 1–999 ms</td><td class="mono">632 ms</td><td>整数毫秒，绝大多数情况</td></tr>
+      <tr><td>完成 · 1–9.99 s</td><td class="mono">1.24 s</td><td>与扫描中的读数同精度，落地不跳字</td></tr>
+      <tr><td>完成 · ≥ 10 s</td><td class="mono">12.8 s</td><td>一位小数，保留「慢了多少」</td></tr>
+    </tbody>
+  </table>
+
+  <h2><span class="n">08</span>三条不能含糊的规则</h2>
+  <div class="spec">
+    <div><span class="k">只量一次扫描</span><span class="v">起点在后台任务里、<code>search_file</code> 调用之前；终点在引擎返回之后、回到 UI 线程之前。UI 刷新延迟不算。</span></div>
+    <div><span class="k">作废的不报数</span><span class="v">扫描途中改了查询或 flag，旧扫描结果会被丢弃（<code>moved_on</code> 分支），它的耗时同样不写——屏幕上的数字属于当前这轮。</span></div>
+    <div><span class="k">与结果同进同退</span><span class="v">耗时与 <code>total_matches</code> 在同一个回调里写入；清空查询、开新文件、换编码导致的清结果，必须一起清耗时。</span></div>
+  </div>
+
+  <h2><span class="n">09</span>落进代码</h2>
+  <p class="lead">状态字段 + 后台计时 + <code>status_bar</code> 里一个分支。约 +45 行，引擎不动，查找条不动。</p>
+
+  <pre class="code"><span class="c">// app.rs — 一个查询的三种时间状态</span>
+<span class="k">pub struct</span> SearchTiming {
+  <span class="k">pub</span> started: Option&lt;Instant&gt;,   <span class="c">// 扫描中才有</span>
+  <span class="k">pub</span> elapsed: Duration,           <span class="c">// 上一轮完成值</span>
+  <span class="k">pub</span> failed: <span class="k">bool</span>,
+}
+
+<span class="c">// 计时落在后台闭包里，避开 UI 调度；只有没被顶掉的那轮才写状态</span>
+<span class="k">let</span> started = Instant::now();
+<span class="k">let</span> outcome = cx.background_spawn(<span class="k">async move</span> {
+  <span class="k">let</span> result = text_ops::search_file(..);
+  (sessions, result, started.elapsed())
+}).await;
+<span class="k">if</span> moved_on { <span class="k">return</span>; }
+this.timing.elapsed = elapsed;
+
+<span class="c">// main_view.rs — 状态栏左侧，接在现有 status 之后</span>
+<span class="k">let</span> (msg, suffix) = self.status_bar_left();
+Label::new(msg).text_xs().text_color(muted)
+  .when_some(suffix, |this, s| this.child(
+    Label::new(s).text_xs().font_family(mono).text_color(text)))</pre>
+
+  <h2><span class="n">10</span>取舍</h2>
+  <div class="spec">
+    <div><span class="k">不做进度条</span><span class="v">引擎只回传已数到多少匹配，没有已读字节数；按匹配画进度会在 0 命中时永远停在 0。</span></div>
+    <div><span class="k">不加图标</span><span class="v">时钟图标在 11px 里只会变成噪点。数字本身已经是信号，前缀 <code>·</code> 已经说明它属于前一句。</span></div>
+    <div><span class="k">不做平均</span><span class="v">平均会让每次读数被历史污染，也让「这次为什么慢」无从判断。永远只报最近一轮。</span></div>
+    <div><span class="k">不重复计数</span><span class="v">查找条里的「1 / 1,284」继续存在：那是当前第几个命中，与总数不同类，两个位置说的是两句不同的话。</span></div>
+  </div>
+
+  <div class="foot">
+    <span>0004 · 查找耗时</span>
+    <span>色板 / 字号取自 theme.rs</span>
+    <span>状态栏 28 · 行高 24 · 等宽 11</span>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  const SIZES = {
+    small: { label: "120 MB",  lines: 1_204_551, baseMs: 26 },
+    mid:   { label: "1.2 GB",  lines: 8_932_006, baseMs: 196 },
+    large: { label: "4.7 GB",  lines: 2_846_104, baseMs: 632 }
+  };
+
+  const state = {
+    theme: "light",
+    size: "large",
+    query: "timeout",
+    regex: false,
+    phase: "idle",     // idle | scanning | done | failed
+    elapsed: 0,
+    total: 0,
+    planned: 0,
+    startedAt: 0,
+    tick: 0,
+    timeout: 0,
+    current: 0
+  };
+
+  const $ = (s, r) => (r || document).querySelector(s);
+  const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+  const esc = v => String(v)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+  const escRe = v => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const fmtInt = n => n.toLocaleString("en-US");
+
+  function hash(s) {
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return (h >>> 0);
+  }
+
+  /* One clock, one formatter: the strip of prose and the status bar must never
+     quote two different precisions for the same run. */
+  function formatElapsed(ms, scanning) {
+    if (scanning) {
+      if (ms < 10000) return { val: (ms / 1000).toFixed(2), unit: "s" };
+      return { val: String(Math.floor(ms / 1000)), unit: "s" };
+    }
+    if (ms < 1) return { val: "<1", unit: "ms" };
+    if (ms < 1000) return { val: String(Math.round(ms)), unit: "ms" };
+    if (ms < 10000) return { val: (ms / 1000).toFixed(2), unit: "s" };
+    return { val: (ms / 1000).toFixed(1), unit: "s" };
+  }
+
+  function isValidRegex(q) {
+    try { new RegExp(q); return true; } catch (e) { return false; }
+  }
+
+  function plannedScan(query, sizeKey, regex) {
+    if (!query) return 0;
+    if (regex && !isValidRegex(query)) return 8;
+    if (query === "timeout" && sizeKey === "large" && !regex) return 632;
+    const size = SIZES[sizeKey];
+    let ms = size.baseMs * (0.9 + (hash(query) % 100) / 500);
+    if (regex) ms *= 3.2;
+    return Math.max(2, Math.round(ms));
+  }
+
+  function hitTotal(query, sizeKey) {
+    if (!query) return 0;
+    if (query === "timeout") return sizeKey === "small" ? 96 : 1284;
+    if (/^(none|nomatch|zzz)/i.test(query)) return 0;
+    const scale = sizeKey === "small" ? 0.18 : sizeKey === "mid" ? 0.62 : 1;
+    return Math.max(1, Math.round((3 + (hash(query) % 2400)) * scale));
+  }
+
+  /* ---------- the status bar's left slot ---------- */
+
+  // `figure` is null when there is nothing to report. `label` is the sentence
+  // before the dot; it already says how many, so the number never repeats it.
+  function leftSlot() {
+    if (!state.query) {
+      return { label: "", figure: null, tone: "" };
+    }
+    if (state.phase === "scanning") {
+      const t = formatElapsed(state.elapsed, true);
+      return { label: "查找中", figure: `${t.val} ${t.unit}`, tone: "live" };
+    }
+    if (state.phase === "failed") {
+      return { label: "查找失败：正则表达式语法错误", figure: null, tone: "danger" };
+    }
+    const t = formatElapsed(state.elapsed, false);
+    if (state.total === 0) {
+      return { label: "整个文件没有匹配", figure: `${t.val} ${t.unit}`, tone: "" };
+    }
+    return {
+      label: `${fmtInt(state.total)} 处匹配`,
+      figure: `${t.val} ${t.unit}`,
+      tone: ""
+    };
+  }
+
+  function statusHTML(o) {
+    const opts = o || {};
+    const slot = opts.slot || leftSlot();
+    const size = SIZES[opts.size || state.size];
+    // `hiddenTiming` is the selected-rows case: the selection owns the slot, but
+    // the measurement is still in hand and comes back when the selection clears.
+    const figure = slot.figure
+      ? `<span class="timing ${slot.tone || ""}">${esc(slot.figure)}</span>`
+      : "";
+    const tail = opts.tail === false ? "" :
+      `<span class="mono">1,204,551–1,204,574</span>` +
+      `<span class="mono">${size.label}</span>` +
+      `<span class="mono">${fmtInt(size.lines)} 行</span>`;
+    return `<span class="msg">${esc(slot.label)}</span>` +
+      (slot.figure ? `<span class="sep-dot">·</span>${figure}` : "") +
+      `<span class="grow"></span>` + tail;
+  }
+
+  /* ---------- the strip, deliberately unchanged ---------- */
+  function barHTML(o) {
+    const opts = o || {};
+    const query = opts.query !== undefined ? opts.query : state.query;
+    const timing = opts.inlineTiming;
+    const count = opts.count !== undefined ? opts.count
+      : (state.phase === "scanning" && state.query ? "查找中" : countText());
+    const total = opts.total !== undefined ? opts.total : state.total;
+    const off = total === 0 || state.phase === "scanning";
+    const arrow = (id, label, step) =>
+      `<button type="button" class="fbtn" data-step="${step}" ${off ? "disabled" : ""}` +
+      ` aria-label="${label}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none"` +
+      ` stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">` +
+      `<use href="#${id}"/></svg></button>`;
+
+    return `<div class="fbar">
+      <button type="button" class="fbtn" aria-label="切换到替换" title="切换到替换">` +
+        `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-right"/></svg></button>
+      <div class="ffield${opts.staticField ? " static" : ""}">` +
+        (opts.staticField ? esc(query) : `<input type="text" id="${opts.inputId || "q"}"` +
+          ` value="${esc(query)}" placeholder="查找" spellcheck="false" aria-label="查找内容">`) +
+      `</div>
+      <span class="fcount${state.phase === "done" && state.total === 0 ? " danger" : ""}">${esc(count)}</span>
+      ${timing !== undefined ? inlineTimingHTML(timing) : ""}
+      ${arrow("i-up", "上一个", "-1")}${arrow("i-down", "下一个", "1")}
+      <button type="button" class="ftoggle" data-flag="case" aria-pressed="false"` +
+        ` title="区分大小写">Aa</button>
+      <button type="button" class="ftoggle${state.regex ? " on" : ""}" data-flag="regex"` +
+        ` aria-pressed="${state.regex}" title="正则表达式">.*</button>
+      <span class="grow"></span>
+      <button type="button" class="fbtn" aria-label="关闭查找" title="关闭">` +
+        `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><use href="#i-x"/></svg></button>
+    </div>`;
+  }
+
+  // The rejected design, shown only in the comparison. Fixed 88px so the
+  // steppers do not twitch — which is exactly the cost being illustrated.
+  function inlineTimingHTML(t) {
+    if (!t || t.phase === "idle") {
+      return `<span class="ftime-slot" style="width:88px;flex:none"></span>`;
+    }
+    if (t.phase === "failed") {
+      return `<span class="ftime-slot" style="width:88px;flex:none"></span>`;
+    }
+    const v = formatElapsed(t.elapsed, t.phase === "scanning");
+    return `<span class="ftime-slot" style="width:88px;flex:none;display:flex;align-items:center">` +
+      `<span class="ftime" style="height:20px;padding:0 6px;border-radius:4px;display:flex;` +
+      `align-items:center;gap:4px;font:11px/1 var(--mono);font-variant-numeric:tabular-nums;` +
+      (t.phase === "scanning"
+        ? "background:rgba(180,93,0,.09);box-shadow:inset 0 0 0 1px rgba(180,93,0,.28);color:var(--accent)"
+        : "color:var(--muted)") + `">` +
+      (t.phase === "scanning" ? `<span style="font-size:10.5px;color:var(--faint)">查找中</span>` : "") +
+      `<span style="font-size:11.5px">${v.val}</span><span style="font-size:10.5px">${v.unit}</span></span></span>`;
+  }
+
+  function countText() {
+    if (!state.query) return "";
+    if (state.phase === "failed") return "—";
+    if (state.total === 0) return "无匹配";
+    return `${Math.min(state.current + 1, state.total)} / ${fmtInt(state.total)}`;
+  }
+
+  /* ---------- log grid ---------- */
+  const LOG = [
+    ["03:14:02.101","INFO ","gw","listen 0.0.0.0:8443, 12 workers"],
+    ["03:14:03.284","INFO ","auth","token cache warm, 4096 entries"],
+    ["03:14:04.870","WARN ","gw","upstream order-svc slow: 1.8s"],
+    ["03:14:05.113","INFO ","gw","POST /v1/orders 201 42ms"],
+    ["03:14:06.402","ERROR","order","timeout after 30s calling inventory"],
+    ["03:14:06.905","WARN ","gw","retry 1/3 timeout after 30s"],
+    ["03:14:07.882","INFO ","gw","POST /v1/checkout 200 61ms"],
+    ["03:14:09.004","WARN ","pay","callback timeout after 30s, order 8823194"],
+    ["03:14:09.771","INFO ","gw","GET /healthz 200 1ms"],
+    ["03:14:11.338","ERROR","pay","upstream timeout after 30s (gateway)"],
+    ["03:14:12.019","INFO ","order","snapshot written, 214 rows"],
+    ["03:14:13.550","WARN ","gw","rate limit 92% of 1200 rps"],
+    ["03:14:14.206","INFO ","auth","refresh token for uid 10422"],
+    ["03:14:15.913","WARN ","inventory","timeout after 30s, fell back to cache"],
+    ["03:14:16.240","INFO ","gw","POST /v1/orders 201 38ms"],
+    ["03:14:17.665","ERROR","gw","deadline exceeded: context timeout"],
+    ["03:14:19.118","WARN ","order","timeout after 30s calling pricing"],
+    ["03:14:20.771","INFO ","gw","PUT /v1/profile 200 27ms"],
+    ["03:14:21.330","WARN ","gw","upstream queue depth 128"],
+    ["03:14:22.885","ERROR","order","timeout after 30s, order 8823217 rolled back"],
+    ["03:14:23.419","INFO ","auth","token cache warm, 4096 entries"],
+    ["03:14:24.902","WARN ","gw","retry 2/3 timeout after 30s"],
+    ["03:14:26.004","INFO ","gw","GET /v1/orders/8823217 200 12ms"]
+  ];
+
+  function highlight(text, query, cur) {
+    if (!query) return esc(text);
+    let re;
+    try {
+      re = new RegExp(state.regex ? query : escRe(query), "gi");
+    } catch (e) {
+      return esc(text);
+    }
+    let out = "", last = 0, m, first = true, guard = 0;
+    while ((m = re.exec(text)) !== null && guard++ < 100) {
+      if (m[0].length === 0) { re.lastIndex++; continue; }
+      out += esc(text.slice(last, m.index));
+      out += `<mark${cur && first ? ' class="cur"' : ""}>${esc(m[0])}</mark>`;
+      first = false;
+      last = m.index + m[0].length;
+    }
+    return out + esc(text.slice(last));
+  }
+
+  function gridHTML() {
+    return LOG.map((row, i) => {
+      const [ts, lvl, src, msg] = row;
+      const text = `${ts}  ${lvl.padEnd(5)} ${src.padEnd(7, " ")} ${msg}`;
+      const body = highlight(text, state.query, i === 4 + state.current);
+      return `<div class="gline"><div class="gut2"><span class="mk${i === 8 ? " on" : ""}"></span>` +
+        `<span>${fmtInt(1204551 + i)}</span></div><div class="gtext">${body}</div></div>`;
+    }).join("");
+  }
+
+  /* ---------- rendering ---------- */
+  let run = 0;
+
+  function mountBar() {
+    $("#main-bar").innerHTML = barHTML({ inputId: "q" });
+    const input = $("#q");
+    if (input) input.value = state.query;
+  }
+
+  function syncBar() {
+    const bar = $("#main-bar");
+    if (!bar || !$(".fbar", bar)) { mountBar(); return; }
+    const count = $(".fcount", bar);
+    if (count) {
+      count.textContent = countText();
+      count.classList.toggle("danger", state.phase === "done" && state.total === 0);
+    }
+    const off = state.total === 0 || state.phase === "scanning";
+    $$("[data-step]", bar).forEach(b => { b.disabled = off; });
+  }
+
+  function render() {
+    syncBar();
+    $("#grid").innerHTML = gridHTML();
+    $("#status-main").innerHTML = statusHTML({});
+  }
+
+  /* ---------- one scan, one clock ---------- */
+  function stopClock() {
+    if (state.tick) { clearInterval(state.tick); state.tick = 0; }
+    if (state.timeout) { clearTimeout(state.timeout); state.timeout = 0; }
+  }
+
+  function beginScan(query) {
+    stopClock();
+    run += 1;
+    const mine = run;
+    if (!query) {
+      state.phase = "idle"; state.total = 0; state.elapsed = 0;
+      render(); return;
+    }
+    state.phase = "scanning";
+    state.total = 0;
+    state.elapsed = 0;
+    state.current = 0;
+    state.planned = plannedScan(query, state.size, state.regex);
+    state.startedAt = performance.now();
+    render();
+    state.tick = setInterval(() => {
+      if (mine !== run) return;
+      state.elapsed = performance.now() - state.startedAt;
+      render();
+    }, 100);
+    state.timeout = setTimeout(() => {
+      if (mine !== run) return;
+      stopClock();
+      state.elapsed = state.planned;
+      state.total = state.regex && !isValidRegex(query) ? 0 : hitTotal(query, state.size);
+      state.phase = state.regex && !isValidRegex(query) ? "failed" : "done";
+      render();
+    }, state.planned);
+  }
+
+  /* ---------- the comparison ---------- */
+  function renderCompare() {
+    $("#bar-inline").innerHTML = barHTML({
+      query: "timeout", count: "1 / 1,284", total: 1284, staticField: true,
+      inlineTiming: { phase: "done", elapsed: 632 }
+    });
+    // A specimen, not a readout: the comparison must show the same finished run
+    // as the strip above it, whatever the live demo happens to be doing.
+    $("#status-compare").innerHTML = statusHTML({
+      slot: { label: "1,284 处匹配", figure: "632 ms" }, tail: false
+    });
+  }
+
+  /* ---------- states gallery ---------- */
+  const GALLERY = [
+    { n: "未查找", d: "左侧整段消失，不写 0、不留占位；右侧文件属性照常",
+      slot: { label: "", figure: null }, total: 0 },
+    { n: "扫描中", d: "计数说“查找中”，数字在走；100ms 刷新",
+      slot: { label: "查找中", figure: "0.42 s", tone: "live" }, total: 0 },
+    { n: "完成", d: "「多少 · 多久」一句话。这是绝大多数时候的样子",
+      slot: { label: "1,284 处匹配", figure: "632 ms" }, total: 1284 },
+    { n: "无匹配", d: "“没有”也是一次完整扫描，同样报时",
+      slot: { label: "整个文件没有匹配", figure: "1.24 s" }, total: 0 },
+    { n: "正则失败", d: "不报耗时：没有发生扫描",
+      slot: { label: "查找失败：正则表达式语法错误", figure: null, tone: "danger" }, total: 0, countDanger: true },
+    { n: "有选区", d: "跟随最新动作：点单元格归选区，查找时归读数，耗时不清空",
+      slot: { label: "已选 3 行 × 5 列", figure: null }, total: 1284 }
+  ];
+
+  function renderGallery() {
+    $("#gallery").innerHTML = GALLERY.map((g, i) => {
+      return `<div class="state">
+        <div class="state-head">
+          <span class="idx">${String(i + 1).padStart(2, "0")}</span>
+          <span class="name">${esc(g.n)}</span>
+          <span class="desc">${esc(g.d)}</span>
+        </div>
+        <div class="window flat"><div class="status">${statusHTML({ slot: g.slot, size: "large" })}</div></div>
+      </div>`;
+    }).join("");
+  }
+
+  /* ---------- anatomy: measured from the real status bar ---------- */
+  // The figure shows one fixed, representative state, not whatever the demo is
+  // doing: an anatomy drawing that changes while you read it is not a drawing.
+  // It is re-measured after fonts load, because a fallback face has different
+  // advance widths and the ticks would be one text run behind.
+  function renderAnatomy() {
+    const bar = $("#an-bar"), ticks = $("#an-ticks");
+    if (!bar || !ticks) return;
+    bar.innerHTML = `<div class="status">${statusHTML({
+      slot: { label: "1,284 处匹配", figure: "632 ms" }, size: "large"
+    })}</div>`;
+    const msg = $(".msg", bar), timing = $(".timing", bar), grow = $(".grow", bar);
+    // The trailing three (range, size, lines) share one tick from the first of
+    // them to the right edge; they are one group, not three.
+    const kids = Array.from(bar.querySelector(".status").children);
+    // The status bar's own left padding is part of the box; offsetLeft includes
+    // it, so no guesswork about 12px.
+    const tick = (el, key, name) => {
+      if (!el) return "";
+      const r = el.getBoundingClientRect();
+      const base = bar.getBoundingClientRect();
+      return `<div class="t" style="left:${Math.round(r.x - base.x)}px;` +
+        `width:${Math.round(r.width)}px">${key} <span>${name}</span><b>${Math.round(r.width)}</b></div>`;
+    };
+    ticks.innerHTML =
+      tick(msg, "A", "消息") + tick(timing, "B", "耗时") +
+      tick(grow, "C", "弹簧") +
+      tick(null, "", "") +
+      (() => {
+        const first = kids[kids.length - 3];
+        const r = first.getBoundingClientRect(), base = bar.getBoundingClientRect();
+        const right = bar.querySelector(".status").getBoundingClientRect().right - 12;
+        return `<div class="t" style="left:${Math.round(r.x - base.x)}px;` +
+          `width:${Math.round(right - r.x)}px">D <span>行范围 · 体积 · 行数</span></div>`;
+      })();
+  }
+
+  /* ---------- events ---------- */
+  document.addEventListener("input", e => {
+    if (e.target.id === "q") {
+      state.query = e.target.value;
+      beginScan(state.query);
+    }
+  });
+  document.addEventListener("click", e => {
+    const theme = e.target.closest("[data-theme-btn]");
+    if (theme) { state.theme = theme.dataset.themeBtn; applyTheme(); return; }
+    const size = e.target.closest("[data-size-btn]");
+    if (size) {
+      state.size = size.dataset.sizeBtn;
+      $$("[data-size-btn]").forEach(b => b.setAttribute("aria-pressed",
+        String(b.dataset.sizeBtn === state.size)));
+      beginScan(state.query);
+      return;
+    }
+    const flag = e.target.closest("[data-flag]");
+    if (flag) {
+      // Update the toggle in place. Rebuilding the strip would throw away the
+      // field's caret and the text you were still typing — the real app's
+      // controlled `Toggle` does not do that either.
+      state.regex = !state.regex;
+      flag.classList.toggle("on", state.regex);
+      flag.setAttribute("aria-pressed", String(state.regex));
+      beginScan(state.query);
+      return;
+    }
+    const step = e.target.closest("[data-step]");
+    if (step && !step.disabled && state.total > 0) {
+      state.current = (state.current + Number(step.dataset.step) + state.total) % state.total;
+      render();
+    }
+  });
+  $("#replay").addEventListener("click", () => beginScan(state.query));
+
+  function applyTheme() {
+    document.body.dataset.theme = state.theme;
+    $$("[data-theme-btn]").forEach(b => b.setAttribute("aria-pressed",
+      String(b.dataset.themeBtn === state.theme)));
+  }
+
+  /* ---------- boot ---------- */
+  applyTheme();
+  renderCompare();
+  renderGallery();
+  mountBar();
+  render();
+  renderAnatomy();
+  beginScan(state.query);
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => renderAnatomy());
+  }
+  window.addEventListener("resize", renderAnatomy);
+})();
+</script>
+</body>
+</html>

@@ -26,7 +26,7 @@ use gpui_kit::base::SelectableText;
 use gpui_kit::base::input::Copy as CopyText;
 use gpui_kit::*;
 
-use crate::app::{Panel, PeekApp, TitleMenu, UpdatePhase, ViewMode};
+use crate::app::{Panel, PeekApp, StatusLeft, TitleMenu, UpdatePhase, ViewMode};
 use crate::theme;
 
 /// One row, in pixels. Every height in the grid derives from it, so the gutter
@@ -2191,22 +2191,37 @@ impl PeekApp {
     let muted = cx.theme().muted_foreground;
     let mono = cx.theme().mono_font_family.clone();
     let size = cx.theme().mono_font_size;
-    let status = self.status.clone();
     let window_start = self.window_start;
     let loaded = self.lines.len();
-    let busy = self.busy;
     // Filtered rows keep their original numbers, so the range is translated
     // rather than derived from the list index.
     let first_line = self.line_number_at(window_start).unwrap_or(window_start + 1);
     let last_line = self
       .line_number_at(window_start + loaded.saturating_sub(1))
       .unwrap_or(window_start + loaded);
-    // A cell selection is the most specific state on screen, so it takes the
-    // left slot while it exists; the status message returns when it is cleared.
-    let status_text: SharedString = match self.selection_summary() {
-      Some(summary) => summary.into(),
-      None if busy => "查找中".into(),
-      None => status,
+    // The status bar has one left slot and more than one claimant: a cell
+    // selection, the scan readout, a plain message. `status_left` resolves that
+    // precedence (asserted in `views::tests::the_status_slot_follows_the_newest_action`),
+    // so the view only has to render what it picks.
+    //
+    // The scan line is one sentence with two halves: how many hits, then how
+    // long the scan took. The duration is a measurement, so it gets the mono
+    // face and full foreground while the count stays prose — that is the whole
+    // visual difference, and it is why this is a pair of labels and not a
+    // `format!`.
+    let (status_text, search_figure): (SharedString, Option<SharedString>) =
+      match self.status_left() {
+        StatusLeft::Selection(summary) => (summary.into(), None),
+        StatusLeft::Search(line) => {
+          let figure = (!line.after.is_empty()).then(|| line.after.into());
+          (line.before.into(), figure)
+        }
+        StatusLeft::Message(text) => (text.into(), None),
+      };
+    let figure_color = if self.find_timing.failed {
+      cx.theme().danger
+    } else {
+      cx.theme().foreground
     };
 
     h_flex()
@@ -2218,9 +2233,27 @@ impl PeekApp {
       .border_t_1()
       .border_color(theme::hairline(cx))
       .child(
-        Label::new(status_text)
-          .text_xs()
-          .text_color(muted),
+        // "how many · how long" is one sentence, so it is one group: the bar's
+        // own 12px gap would read as two unrelated facts, and it is reserved
+        // for separating this slot from the flexible gap after it.
+        h_flex()
+          .gap(px(7.))
+          .items_center()
+          .child(
+            Label::new(status_text)
+              .text_xs()
+              .text_color(muted),
+          )
+          .when_some(search_figure, |this, figure| {
+            this
+              .child(div().text_xs().text_color(muted).child("·"))
+              .child(
+                Label::new(figure)
+                  .text_xs()
+                  .font_family(mono.clone())
+                  .text_color(figure_color),
+              )
+          }),
       )
       .child(div().flex_1())
       .when(loaded > 0, |this| {

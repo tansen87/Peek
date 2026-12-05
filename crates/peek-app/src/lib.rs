@@ -21,6 +21,7 @@ pub mod actions;
 pub mod app;
 pub mod assets;
 pub mod csv;
+pub mod find_timing;
 pub mod platform;
 pub mod session;
 pub mod session_state;

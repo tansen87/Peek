@@ -4,7 +4,7 @@
 
 本文件只写两件事:不知道就会出事 / 会白跑一遍的硬约束,以及"想改 X 该读哪"。冲突时以 `docs/index.md` 为准——它是权威上下文,本文件是它的门禁摘要。
 
-> 最后校验:2026-12-05。`cargo test -p peek` = 103 个 lib 测试 + 1 个集成测试(`crates/peek-app/tests/probe_min.rs`),约 0.5s 全绿。
+> 最后校验:2026-12-05。`cargo test -p peek` = 119 个 lib 测试 + 1 个集成测试(`crates/peek-app/tests/probe_min.rs`),约 0.5s 全绿。
 
 ---
 
@@ -26,7 +26,7 @@
 ```bash
 cargo run -p peek                        # 空窗口
 cargo run -p peek -- "D:\logs\big.log"   # 顺带打开一个文件
-cargo test -p peek                       # 103 + 1 项,约 0.5s;卡住 = 又 livelock 了
+cargo test -p peek                       # 119 + 1 项,约 0.5s;卡住 = 又 livelock 了
 cargo test -p peek --lib ensure_range    # 单个用例按名字过滤
 cargo check -p peek --bins               # 只应有一条 Windows 增量锁文件的环境噪音警告
 RUST_LOG=peek=debug cargo run -p peek    # 开日志
@@ -51,7 +51,7 @@ RUST_LOG=peek=debug cargo run -p peek    # 开日志
 | `crates/peek-app/src/csv.rs` | 分隔符识别、RFC 4180 切分、列宽/数字列、筛选条件解析(纯函数) |
 | `crates/peek-app/src/views/main_view.rs` | 自绘标题栏(含更新入口/面板)、标签条、行网格、表格模式、结果面板、状态栏 |
 | `crates/peek-app/src/views/find_bar.rs` / `find_panel.rs` | 查找/替换/跳转的内联条 · 只剩编码选择的对话框 |
-| `crates/peek-app/src/views/tests.rs` | 视图级测试(真实窗口、真实键位,2194 行) |
+| `crates/peek-app/src/views/tests.rs` | 视图级测试(真实窗口、真实键位,2700 行) |
 | `crates/peek-app/src/theme.rs` | 唯一色板 + 派生 token + 主题切换 |
 | `crates/peek-app/src/update.rs` | 更新引擎:`latest.json` 解析/版本比较/下载/minisign 验签/安装器交接;不 import GPUI |
 | `crates/peek-app/build.rs` + `peek.rc` | 链接期把 `icons/icon.ico` 嵌进 exe(窗口/任务栏图标) |
@@ -111,7 +111,7 @@ RUST_LOG=peek=debug cargo run -p peek    # 开日志
 ## 7. 改完
 
 ```bash
-cargo test -p peek           # 103 + 1 项全绿,约 0.5s;挂住或超时就是又 livelock 了
+cargo test -p peek           # 119 + 1 项全绿,约 0.5s;挂住或超时就是又 livelock 了
 cargo check -p peek --bins   # 除 Windows 增量锁文件噪音外不应有警告
 ```
 
@@ -136,4 +136,4 @@ cargo check -p peek --bins   # 除 Windows 增量锁文件噪音外不应有警�
 | `README.md` | 用户视角的功能、快捷键、运行手册 |
 | `docs/design/0003_large-csv-workbench.md` | 一期 CSV 表格的设计稿与实现清单(含未做项) |
 | `docs/design/0001_*`、`0002_*` | 历史迁移方案,描述已删除的 Tauri 栈,只能当背景 |
-| `docs/design/prototype/` | 设计原型(HTML):CSV 工作台、标题栏与菜单栏合并 |
+| `docs/design/prototype/` | 设计原型(HTML):CSV 工作台、标题栏与菜单栏合并、0004 查找耗时(状态栏) |

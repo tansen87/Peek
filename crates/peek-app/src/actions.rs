@@ -10,7 +10,7 @@ use std::ops::Range;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 
-use crate::app::{BottomTab, Panel, PeekApp};
+use crate::app::{BottomTab, Panel, PeekApp, StatusClaim};
 use crate::text_ops;
 
 impl PeekApp {
@@ -38,6 +38,12 @@ impl PeekApp {
   pub fn open_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
     self.panel = panel;
     if panel.is_strip() {
+      // Opening the find strip re-opens the question it answers, so a reading
+      // still in hand goes back on screen instead of the row count behind a
+      // selection that was already there when the strip was last closed.
+      if panel.is_find() && self.find_timing.has_reading() {
+        self.claim_status_for_search();
+      }
       // The strip is part of this view, so opening it is just focus: no dialog,
       // nothing to dismiss, the grid keeps its scroll position and stays live.
       let handle = match panel {
@@ -84,6 +90,11 @@ impl PeekApp {
       // The strip's input held the caret; with the strip gone the keyboard
       // belongs to the grid again, or the next Ctrl+F would land nowhere.
       self.focus_handle.focus(window, cx);
+      // Putting the search away is itself the newest action, so a selection
+      // that was being crowded out gets the left slot back. Without this a
+      // reader who closes the strip still sees the old count, and the selected
+      // rows they are looking at go unlabelled.
+      self.status_claim = StatusClaim::Selection;
     }
     cx.notify();
   }
@@ -154,11 +165,22 @@ impl PeekApp {
     let scanned = query.clone();
     self.searching = true;
     self.busy = true;
+    // The scan is the newest thing the reader asked for, so it takes the status
+    // bar's left slot from a cell selection left over from an earlier click.
+    self.claim_status_for_search();
+    // Queue the live readout before the scan starts: the status bar shows the
+    // elapsed time from here on, so a slow file says something while it works.
+    self.find_timing.begin();
+    self.pulse_timing(window, cx);
     cx.notify();
 
     cx.spawn_in(window, async move |this, cx| {
       let outcome = cx
         .background_spawn(async move {
+          // Started here, not at the keystroke: the wait for the store is not
+          // this scan's cost. Stopped before the continuation, so landing on the
+          // UI thread is not billed either.
+          let started = std::time::Instant::now();
           let result = text_ops::search_file(
             &mut sessions,
             &path,
@@ -168,7 +190,7 @@ impl PeekApp {
             1,
             crate::session::MAX_LINES_PER_REQUEST,
           );
-          (sessions, result)
+          (sessions, result, started.elapsed())
         })
         .await;
 
@@ -181,10 +203,13 @@ impl PeekApp {
           let moved_on =
             pattern != scanned || this.case_sensitive != case_sensitive || this.use_regex != use_regex;
           if moved_on {
+            // The scan that just finished is not the one on screen, so its
+            // duration is not either. Do not record it; the re-run times itself.
             this.search_whole_file(window, cx);
             cx.notify();
             return;
           }
+          let elapsed = outcome.2;
           match outcome.1 {
             Ok((total, matches)) => {
               this.total_matches = total;
@@ -196,9 +221,18 @@ impl PeekApp {
                 0 => "整个文件没有匹配".into(),
                 n => format!("{n} 处匹配").into(),
               };
+              this.find_timing.finish(elapsed, false);
               this.focus_first_match(cx);
             }
-            Err(e) => this.status = format!("查找失败: {e}").into(),
+            Err(e) => {
+              this.status = format!("查找失败: {e}").into();
+              // Nothing was scanned, so there is no duration to report — but a
+              // stale count must not survive a failed pattern either.
+              this.matches.clear();
+              this.total_matches = 0;
+              this.current_match = 0;
+              this.find_timing.finish(elapsed, true);
+            }
           }
           cx.notify();
         })
@@ -223,6 +257,8 @@ impl PeekApp {
     }
 
     let mut sessions = std::mem::take(&mut self.sessions);
+    self.claim_status_for_search();
+    let started = self.find_timing.begin();
     let result = text_ops::search_file(
       &mut sessions,
       &path,
@@ -232,6 +268,7 @@ impl PeekApp {
       1,
       crate::session::MAX_LINES_PER_REQUEST,
     );
+    let elapsed = started.elapsed();
     self.sessions = sessions;
 
     match result {
@@ -245,12 +282,19 @@ impl PeekApp {
           0 => "整个文件没有匹配".into(),
           n => format!("{n} 处匹配").into(),
         };
+        self.find_timing.finish(elapsed, false);
         self.focus_first_match(cx);
         cx.notify();
         Ok(())
       }
       Err(e) => {
         self.status = format!("查找失败: {e}").into();
+        // Matches from the previous pattern would outlive the failure and keep
+        // highlighting lines the current pattern does not match.
+        self.matches.clear();
+        self.total_matches = 0;
+        self.current_match = 0;
+        self.find_timing.finish(elapsed, true);
         cx.notify();
         Err(e)
       }
@@ -272,6 +316,8 @@ impl PeekApp {
     self.matches.clear();
     self.total_matches = 0;
     self.current_match = 0;
+    // A duration without the hits it measured is a lie about a different run.
+    self.find_timing.clear();
     self.status = SharedString::default();
     cx.notify();
   }
@@ -340,6 +386,7 @@ impl PeekApp {
               this.lines.clear();
               this.matches.clear();
               this.total_matches = 0;
+              this.find_timing.clear();
               this.window_start = 0;
               this.panel = Panel::None;
               window.close_all_dialogs(cx);
@@ -402,6 +449,8 @@ impl PeekApp {
     self.finish_open(sessions, reopened, first, window, cx);
     self.matches.clear();
     self.total_matches = 0;
+    // The file's bytes changed under the scan that produced these hits.
+    self.find_timing.clear();
     self.panel = Panel::None;
     window.close_all_dialogs(cx);
     self.status = format!("已替换 {count} 处").into();
@@ -437,6 +486,7 @@ impl PeekApp {
         self.lines = first.unwrap_or_default();
         self.matches.clear();
         self.total_matches = 0;
+        self.find_timing.clear();
         self.panel = Panel::None;
         window.close_all_dialogs(cx);
         self.sync_title(window);
@@ -502,6 +552,7 @@ impl PeekApp {
               this.status = format!("已替换 {count} 处").into();
               this.matches.clear();
               this.total_matches = 0;
+              this.find_timing.clear();
               this.panel = Panel::None;
               window.close_all_dialogs(cx);
               let start = this.window_start;

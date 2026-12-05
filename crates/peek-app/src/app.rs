@@ -234,6 +234,42 @@ pub struct FilterView {
   pub total: usize,
 }
 
+/// The status bar's search line, split so the count and the duration can carry
+/// different type: prose, then a measured figure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindTimingLine {
+  pub before: String,
+  /// Empty when there is no duration to report (a failed pattern).
+  pub after: String,
+}
+
+/// What occupies the status bar's single left slot this frame.
+///
+/// Exactly one of these is true at a time, which is why it is an enum rather
+/// than three optional fields: the slot holding a selection summary *and* a
+/// scan line was the bug that made searches look silent in the table view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusLeft {
+  /// `已选 3 行 × 5 列 · 15 单元格`: a cell selection has the slot.
+  Selection(String),
+  /// `1,284 处匹配 · 632 ms`, or `查找中 · 0.42 s` while the scan runs.
+  Search(FindTimingLine),
+  /// Anything else the app has to say, including the bare `查找中` fallback.
+  Message(String),
+}
+
+/// Which of the status bar's two claimants spoke last.
+///
+/// A cell selection can outlive the search that followed it, so "a selection
+/// exists" is not the same as "the reader is selecting". The slot follows the
+/// most recent intent instead: click a cell and the summary shows, type in the
+/// find strip and the scan readout takes over until the next cell click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusClaim {
+  Selection,
+  Search,
+}
+
 impl Panel {
   pub fn from_find(with_replace: bool) -> Self {
     if with_replace { Panel::Replace } else { Panel::Find }
@@ -314,11 +350,17 @@ pub struct PeekApp {
 
   pub matches: Vec<SearchMatch>,
   pub total_matches: usize,
+  /// How long the scan that produced `matches` took, and whether one is
+  /// running. Shown in the status bar beside the count; cleared with it.
+  pub find_timing: crate::find_timing::FindTiming,
   /// Which hit the strip is standing on, 0-based. The find bar reads it for
   /// `3 / 40`, the grid draws it solid, and `↑`/`↓` move it.
   pub current_match: usize,
 
   pub panel: Panel,
+  /// Which of the status bar's two claimants spoke last. The slot itself holds
+  /// one sentence; this is the tie-break when both have something to say.
+  pub status_claim: StatusClaim,
   /// Which title-bar dropdown is open, if any. The window draws its own title
   /// bar (the system one is hidden), so the delimiter and encoding pickers are
   /// popups anchored under their trigger rather than dialogs.
@@ -491,8 +533,10 @@ impl PeekApp {
       use_regex: false,
       matches: Vec::new(),
       total_matches: 0,
+      find_timing: crate::find_timing::FindTiming::new(),
       current_match: 0,
       panel: Panel::None,
+      status_claim: StatusClaim::Selection,
       title_menu: None,
       title_anchors: [None, None, None],
       update: UpdateState::default(),
@@ -869,6 +913,7 @@ impl PeekApp {
         self.lines = first_window.unwrap_or_default();
         self.matches.clear();
         self.total_matches = 0;
+        self.find_timing.clear();
         self.selected_row = None;
         self.bottom_open = false;
         self.bottom_tab = BottomTab::Matches;
@@ -929,6 +974,7 @@ impl PeekApp {
     self.lines.clear();
     self.matches.clear();
     self.total_matches = 0;
+    self.find_timing.clear();
     self.window_start = 0;
     self.sync_title(window);
     let lines = {
@@ -954,6 +1000,7 @@ impl PeekApp {
     self.lines.clear();
     self.matches.clear();
     self.total_matches = 0;
+    self.find_timing.clear();
     self.window_start = 0;
     self.sync_view_mode_to_tab();
     self.sync_title(window);
@@ -987,6 +1034,7 @@ impl PeekApp {
           self.lines.clear();
           self.matches.clear();
           self.total_matches = 0;
+          self.find_timing.clear();
           self.window_start = 0;
           text_ops::cleanup_sessions(&mut self.sessions);
         } else {
@@ -1157,6 +1205,9 @@ impl PeekApp {
     };
     table.selection = Some(CellRange::new(anchor, focus));
     self.selected_row = None;
+    // The click is the newest thing the reader did, so the summary gets the
+    // status bar's left slot back from whatever search readout was there.
+    self.status_claim = StatusClaim::Selection;
     cx.notify();
   }
 
@@ -1170,6 +1221,7 @@ impl PeekApp {
       CellPos { row, col: last },
     ));
     self.selected_row = Some(row);
+    self.status_claim = StatusClaim::Selection;
     cx.notify();
   }
 
@@ -1511,6 +1563,7 @@ impl PeekApp {
     self.selected_row = None;
     self.matches.clear();
     self.total_matches = 0;
+    self.find_timing.clear();
     if let Some(table) = self.table_mut() {
       table.selection = None;
     }
@@ -1892,6 +1945,117 @@ impl PeekApp {
     if restore.line > 1 {
       self.reveal_line(restore.line, window, cx);
     }
+  }
+
+  /// The status bar's left slot when a search is involved: how many hits, and
+  /// how long the scan that found them took.
+  ///
+  /// One sentence with two halves, so it is built as a pair rather than a
+  /// string: the view puts `before` in the UI face and `after` in mono, which
+  /// is what makes the figure read as a measurement instead of prose. `None`
+  /// when there is nothing to say — no query, or a scan that has not finished.
+  pub fn status_bar_left(&self) -> Option<FindTimingLine> {
+    let timing = &self.find_timing;
+    if let Some(ms) = timing.running_ms() {
+      return Some(FindTimingLine {
+        before: "查找中".into(),
+        after: crate::find_timing::format_duration(
+          std::time::Duration::from_millis(ms as u64),
+          true,
+        ),
+      });
+    }
+    if timing.failed {
+      // A failed pattern reports no duration: nothing was scanned.
+      return Some(FindTimingLine {
+        before: self.status.to_string(),
+        after: String::new(),
+      });
+    }
+    if !timing.finished {
+      return None;
+    }
+    if self.status.is_empty() {
+      return None;
+    }
+    Some(FindTimingLine {
+      before: self.status.to_string(),
+      after: crate::find_timing::format_duration(timing.elapsed, false),
+    })
+  }
+
+  /// Whether a cell selection may keep the status bar's left slot to itself.
+  ///
+  /// The slot holds one sentence, and a selection summary and a scan readout
+  /// both want it. A selection used to win unconditionally, which was fine
+  /// until the timing landed: clicking one table cell then made every later
+  /// search silent for the rest of the session, because a click leaves a 1×1
+  /// selection behind and nothing in the search path clears it.
+  ///
+  /// So the rule follows the most recent action rather than specificity: a
+  /// running scan always owns the slot, otherwise whichever of the two spoke
+  /// last does. The selection is not destroyed either way — click a cell and it
+  /// comes straight back.
+  pub fn selection_owns_status_bar(&self) -> bool {
+    if self.find_timing.is_running() {
+      return false;
+    }
+    self.status_claim == StatusClaim::Selection
+  }
+
+  /// Hand the status bar's left slot to the search. Called whenever the reader
+  /// types in the find strip or a scan lands, so a 1×1 cell selection left over
+  /// from an earlier click cannot keep muting the readout.
+  pub fn claim_status_for_search(&mut self) {
+    self.status_claim = StatusClaim::Search;
+  }
+
+  /// What the status bar's left slot says this frame: one slot, resolved once.
+  ///
+  /// The view used to make this call inline, asking for the selection summary
+  /// twice per frame and the scan line once. It lives here instead so the rule
+  /// can be asserted without a window — the harness cannot read painted text
+  /// back, and this is exactly the kind of precedence that silently regresses.
+  pub fn status_left(&self) -> StatusLeft {
+    let search = self.status_bar_left();
+    let selection = self.selection_summary();
+    match (search, selection) {
+      (Some(line), _) if !self.selection_owns_status_bar() => StatusLeft::Search(line),
+      (_, Some(summary)) => StatusLeft::Selection(summary),
+      (Some(line), None) => StatusLeft::Search(line),
+      (None, None) if self.busy => StatusLeft::Message("查找中".into()),
+      (None, None) => StatusLeft::Message(self.status.to_string()),
+    }
+  }
+
+  /// Repaint the live readout while a scan runs.
+  ///
+  /// Ten ticks a second is enough for the hundredths to look like they move and
+  /// cheap enough to ignore; the loop ends by itself as soon as the scan does,
+  /// so there is no timer to cancel and nothing that can outlive its scan.
+  pub fn pulse_timing(&self, window: &mut Window, cx: &mut Context<Self>) {
+    let weak = cx.entity().downgrade();
+    cx.spawn_in(window, async move |_this, cx| {
+      loop {
+        cx.background_executor()
+          .timer(std::time::Duration::from_millis(100))
+          .await;
+        let keep = weak
+          .update_in(cx, |app, _window, cx| {
+            if app.find_timing.is_running() {
+              cx.notify();
+              true
+            } else {
+              false
+            }
+          })
+          .unwrap_or(false);
+        if !keep {
+          break;
+        }
+      }
+    })
+    .detach();
   }
 
   /// The status bar's right hand side, rebuilt from the active tab.

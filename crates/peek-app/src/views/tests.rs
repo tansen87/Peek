@@ -15,7 +15,7 @@ use gpui_kit::{
   px, size,
 };
 
-use crate::app::{Panel, PeekApp, TitleMenu};
+use crate::app::{Panel, PeekApp, StatusLeft, TitleMenu};
 use crate::views::main_view::{GUTTER_WIDTH, TITLE_BAR_HEIGHT};
 use gpui_kit::assets::IconName as UiIcon;
 
@@ -1504,6 +1504,80 @@ fn clicking_back_into_the_field_restores_the_caret(cx: &mut TestAppContext) {
   teardown(&mut cx);
 }
 
+/// The status bar's left slot has two claimants and only one seat. The rule is
+/// "the newest action wins", and this pins the hand-offs that make it work: a
+/// cell click takes the slot, a started scan takes it back, closing the strip
+/// returns it, and reopening the strip shows a reading still in hand.
+///
+/// The reported bug lived exactly here: clicking a table cell once meant the
+/// slot answered `已选 1 行 × 1 列` forever, so every later search looked like it
+/// had produced nothing even though the count had landed.
+#[gpui_kit::test]
+fn the_status_slot_follows_the_newest_action(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("slot.csv");
+  std::fs::write(
+    &path,
+    "id,city
+1,上海
+2,杭州
+3,上海
+",
+  )
+  .unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+
+  // Nothing searched, nothing selected: whatever the app has to say, not a
+  // selection summary and not a scan line.
+  app.update(&mut cx, |app, _| {
+    assert!(
+      matches!(app.status_left(), StatusLeft::Message(_)),
+      "a fresh file has neither claimant"
+    );
+  });
+
+  app.update_in(&mut cx, |app, _, cx| app.select_cell(1, 1, false, cx));
+  app.update(&mut cx, |app, _| {
+    assert!(matches!(app.status_left(), StatusLeft::Selection(_)));
+  });
+
+  app.update_in(&mut cx, |app, window, cx| {
+    app.open_panel(Panel::Find, window, cx);
+    app.query.update(cx, |state, cx| state.set_value("上海", window, cx));
+    app.search_whole_file_blocking(cx).ok();
+  });
+  app.update(&mut cx, |app, _| match app.status_left() {
+    StatusLeft::Search(line) => assert_eq!(line.before, "2 处匹配"),
+    other => panic!("the scan took the slot from the selection: {other:?}"),
+  });
+
+  // Closing the strip hands the seat back: the selection is still there and
+  // the reader is now looking at the grid again.
+  app.update_in(&mut cx, |app, window, cx| app.close_panel(window, cx));
+  app.update(&mut cx, |app, _| {
+    assert!(
+      matches!(app.status_left(), StatusLeft::Selection(_)),
+      "closing the strip returns the slot to the selection"
+    );
+  });
+
+  // Reopening it puts the finished reading back, without re-running anything.
+  app.update_in(&mut cx, |app, window, cx| app.open_panel(Panel::Find, window, cx));
+  app.update(&mut cx, |app, _| match app.status_left() {
+    StatusLeft::Search(line) => assert_eq!(line.before, "2 处匹配"),
+    other => panic!("reopening the strip shows the reading in hand: {other:?}"),
+  });
+
+  // And a new cell click is newer than the strip, so it wins again.
+  app.update_in(&mut cx, |app, _, cx| app.select_cell(2, 2, false, cx));
+  app.update(&mut cx, |app, _| {
+    assert!(matches!(app.status_left(), StatusLeft::Selection(_)));
+  });
+  teardown(&mut cx);
+}
+
 /// A `.csv` opens as a table: names from the first row, widths from the sample,
 /// and the amount column recognised as numeric so it can be right aligned.
 #[gpui_kit::test]
@@ -2379,3 +2453,323 @@ fn picking_a_delimiter_does_not_press_the_cell_beneath_the_menu(cx: &mut TestApp
   teardown(&mut cx);
 }
 
+
+// ---------------------------------------------------------------- timing ----
+
+/// The timing slot belongs to the *result*, not to the strip: a scan that was
+/// superseded while it ran is thrown away, so its duration must be thrown away
+/// with it. Reporting it would attach one pattern's duration to another's hits.
+#[gpui_kit::test]
+fn an_abandoned_scan_reports_no_duration(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("timing.txt");
+  sample(&path, 400);
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+
+  app.update_in(&mut cx, |app, window, cx| {
+    app.query.update(cx, |state, cx| state.set_value("needle", window, cx));
+    app.search_whole_file(window, cx);
+    // Same frame, before the background task can return: the reader keeps
+    // typing. The first scan is now obsolete.
+    app.query.update(cx, |state, cx| state.set_value("filler", window, cx));
+    app.search_whole_file(window, cx);
+  });
+
+  settle(&app, &mut cx, |app| !app.searching && app.total_matches > 0);
+
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.matches[0].line_number % 5, 2, "the last pattern won");
+    assert!(
+      app.find_timing.finished,
+      "the winning scan still reports its duration"
+    );
+    assert!(
+      !app.find_timing.failed,
+      "a superseded failure must not stick to the winning result"
+    );
+    // The duration must belong to the winning scan, not merely be present: a
+    // superseded run finishing later would otherwise leave its number next to
+    // the other pattern's hits. The second scan starts after the first, so its
+    // duration is strictly shorter only for identical work — instead assert the
+    // invariant directly: one duration per completed, shown scan.
+    assert_eq!(
+      app.find_timing.running_ms(),
+      None,
+      "no scan may still be in flight once the shown result has landed"
+    );
+    let line = app.status_bar_left().expect("a finished scan has a line");
+    assert!(
+      line.before.ends_with("处匹配"),
+      "the slot describes the winning hits: {}",
+      line.before
+    );
+    assert!(line.after.ends_with("ms") || line.after.ends_with("s"));
+  });
+  teardown(&mut cx);
+}
+
+/// The status bar's left slot is one sentence: how many, then how long. A blank
+/// query must leave it blank rather than showing `0 处匹配 · <1 ms`, and a
+/// selection takes the slot for itself without destroying the measurement.
+#[gpui_kit::test]
+fn the_timing_line_reads_as_one_sentence(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("sentence.txt");
+  sample(&path, 20);
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+
+  // Nothing searched yet: no count, no duration.
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.status_bar_left(), None);
+  });
+
+  app.update_in(&mut cx, |app, window, cx| {
+    app.query.update(cx, |state, cx| state.set_value("needle", window, cx));
+  });
+  app.update(&mut cx, |app, cx| app.search_whole_file_blocking(cx).ok());
+
+  app.update(&mut cx, |app, _| {
+    let line = app.status_bar_left().expect("a finished scan has a line");
+    assert_eq!(line.before, "4 处匹配");
+    assert!(line.after.ends_with("ms"), "duration in ms here: {}", line.after);
+  });
+
+  // A stale duration next to a new, unrelated file is the bug this guards: the
+  // file's own open clears it.
+  let other = dir.path().join("other.txt");
+  sample(&other, 8);
+  open(&app, &mut cx, &other);
+  app.update(&mut cx, |app, _| {
+    assert_eq!(
+      app.status_bar_left(),
+      None,
+      "opening another file must not inherit the previous file's duration"
+    );
+    // Asserted on the state, not only on the rendered line: a blank `status`
+    // would hide a stale duration behind `status_bar_left`'s early return, and
+    // the guard would look green for the wrong reason.
+    assert!(
+      !app.find_timing.finished && !app.find_timing.failed,
+      "the measurement itself must be dropped with the hits"
+    );
+    assert!(
+      app.find_timing.running_ms().is_none(),
+      "and no scan may be left running for the closed file"
+    );
+  });
+  teardown(&mut cx);
+}
+
+/// Replacing rewrites the file, so the previous scan's duration describes text
+/// that no longer exists. Same for an encoding switch: the bytes are re-read.
+#[gpui_kit::test]
+fn a_rewritten_file_drops_the_previous_duration(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("rewrite.txt");
+  sample(&path, 60);
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+
+  app.update_in(&mut cx, |app, window, cx| {
+    app.query.update(cx, |state, cx| state.set_value("needle", window, cx));
+  });
+  app.update(&mut cx, |app, cx| app.search_whole_file_blocking(cx).ok());
+  app.update(&mut cx, |app, _| {
+    assert!(app.find_timing.finished, "a duration is on screen first");
+  });
+
+  // Replacing closes the search: the hits it found are gone with the old text.
+  app.update_in(&mut cx, |app, window, cx| {
+    app
+      .replacement
+      .update(cx, |state, cx| state.set_value("straw", window, cx));
+    app.replace_matches_blocking(window, cx).ok();
+  });
+  app.update(&mut cx, |app, _| {
+    assert!(
+      !app.find_timing.finished,
+      "the duration described the text before the rewrite"
+    );
+    assert_eq!(app.status_bar_left(), None);
+  });
+
+  // And the encoding path: a re-decoded file must not inherit it either.
+  app.update(&mut cx, |app, cx| app.search_whole_file_blocking(cx).ok());
+  app.update(&mut cx, |app, _| assert!(app.find_timing.finished));
+  app.update_in(&mut cx, |app, window, cx| {
+    app.apply_encoding_blocking("UTF-8".into(), window, cx).ok();
+  });
+  app.update(&mut cx, |app, _| {
+    assert!(
+      !app.find_timing.finished,
+      "re-decoding the file invalidates the previous scan"
+    );
+  });
+  teardown(&mut cx);
+}
+
+/// The status bar's left slot and its right hand facts describe different
+/// things — this scan, that file — and both have to survive on one row. The
+/// layout rule is the existing `h_flex().gap_3()` with a flexible gap, so what
+/// is worth pinning is that the two halves stay independent: the facts are
+/// rebuilt from the tab, never from the search.
+#[gpui_kit::test]
+fn the_timing_line_does_not_own_the_file_facts(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("wide.txt");
+  sample(&path, 400);
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+
+  let facts_before = app.update(&mut cx, |app, _| app.meta_text());
+
+  app.update_in(&mut cx, |app, window, cx| {
+    app.query.update(cx, |state, cx| state.set_value("needle", window, cx));
+  });
+  app.update(&mut cx, |app, cx| app.search_whole_file_blocking(cx).ok());
+
+  app.update(&mut cx, |app, _| {
+    let line = app.status_bar_left().expect("a line");
+    assert!(line.before.contains("处匹配"));
+    assert!(!line.after.is_empty());
+    assert_eq!(
+      app.meta_text(),
+      facts_before,
+      "a scan must not rewrite the file's own facts"
+    );
+  });
+  teardown(&mut cx);
+}
+
+/// While a scan is out, the count is still zero. The strip said "无匹配" then —
+/// in danger red — while the status bar said "查找中", two contradictory claims
+/// one row apart. Both now say the same thing, and neither claims a result the
+/// engine has not produced.
+///
+/// This pins the status-bar half. The strip's half is a label rendered from the
+/// same `searching` flag in `find_bar.rs`; the harness has no way to read
+/// painted text back, so it is verified by hand (a 36 MB file, one-letter query:
+/// both readouts reported the scan was running).
+#[gpui_kit::test]
+fn a_running_scan_says_so_in_both_places(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("pending.txt");
+  sample(&path, 500);
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+
+  app.update_in(&mut cx, |app, window, cx| {
+    app.query.update(cx, |state, cx| state.set_value("needle", window, cx));
+    app.search_whole_file(window, cx);
+  });
+
+  // Before the background task can land: both readouts must agree that a scan
+  // is running, and neither may report "no matches" yet.
+  app.update(&mut cx, |app, _| {
+    assert!(app.searching, "the scan is in flight");
+    let line = app.status_bar_left().expect("the status bar has something to say");
+    assert_eq!(line.before, "查找中");
+    assert!(line.after.ends_with('s'), "a live readout: {}", line.after);
+  });
+
+  settle(&app, &mut cx, |app| !app.searching);
+  app.update(&mut cx, |app, _| {
+    let line = app.status_bar_left().expect("a result now");
+    assert!(line.before.ends_with("处匹配"), "{}", line.before);
+  });
+  teardown(&mut cx);
+}
+
+/// Clicking one table cell leaves a 1×1 selection behind, and nothing in the
+/// search path clears it. While a selection owned the status bar's left slot
+/// unconditionally, that one click muted every later search: the scan ran, the
+/// count landed, and the slot still read `已选 1 行 × 1 列`.
+///
+/// The slot now follows what the reader is using: an open find strip (and any
+/// scan it started) outranks a selection, and the selection comes back once
+/// the strip closes.
+#[gpui_kit::test]
+fn a_selected_cell_does_not_hide_the_scan_readout(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("cells.csv");
+  std::fs::write(
+    &path,
+    "id,city,amount\n1,上海,12.00\n2,杭州,30.50\n3,上海,9.00\n",
+  )
+  .unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+
+  // The click that used to poison the slot.
+  app.update_in(&mut cx, |app, _, cx| {
+    app.select_cell(1, 1, false, cx);
+  });
+  app.update(&mut cx, |app, _| {
+    assert!(app.selection_summary().is_some(), "precondition: a cell is picked");
+    assert!(
+      matches!(app.status_left(), StatusLeft::Selection(_)),
+      "with no search open the selection keeps the slot"
+    );
+  });
+
+  // Open the strip and search, the way a reader would.
+  app.update_in(&mut cx, |app, window, cx| {
+    app.open_panel(Panel::Find, window, cx);
+    app.query.update(cx, |state, cx| state.set_value("上海", window, cx));
+    app.search_whole_file(window, cx);
+  });
+
+  // In flight: the slot must already say so, despite the selection.
+  app.update(&mut cx, |app, _| {
+    assert!(app.selection_summary().is_some(), "the cell is still selected");
+    match app.status_left() {
+      StatusLeft::Search(line) => {
+        assert_eq!(line.before, "查找中", "the scan, not the selection");
+        assert!(line.after.ends_with('s'), "and a live figure: {}", line.after);
+      }
+      other => panic!("a running scan must own the slot, got {other:?}"),
+    }
+  });
+
+  settle(&app, &mut cx, |app| !app.searching);
+  // Draw it: the state is right, and the status bar has to lay the two halves
+  // out without panicking on a slot that changed owner mid-frame.
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  app.update(&mut cx, |app, _| match app.status_left() {
+    StatusLeft::Search(line) => {
+      assert_eq!(line.before, "2 处匹配", "the landed count is visible");
+      assert!(!line.after.is_empty(), "with its duration: {line:?}");
+    }
+    other => panic!("a finished scan must own the slot, got {other:?}"),
+  });
+
+  // Closing the strip hands the slot back to the selection, which is still
+  // there — the scan must not have eaten it.
+  app.update_in(&mut cx, |app, window, cx| {
+    app.close_panel(window, cx);
+  });
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  app.update(&mut cx, |app, _| {
+    assert!(
+      matches!(app.status_left(), StatusLeft::Selection(_)),
+      "with the strip gone the selection is all there is to say"
+    );
+  });
+
+  teardown(&mut cx);
+}

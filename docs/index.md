@@ -31,7 +31,7 @@ Peek 是一个 Windows 桌面大文件文本查看器(GB 级日志),单个 GPUI 
 | 运行(开发) | `cargo run -p peek` |
 | 带文件启动 | `cargo run -p peek -- "D:\logs\big.log"` |
 | 开日志 | `RUST_LOG=debug cargo run -p peek`(bash)/ `$env:RUST_LOG="debug"`(PowerShell) |
-| 全部测试 | `cargo test -p peek`(89 项,约 0.3s) |
+| 全部测试 | `cargo test -p peek`(120 项,约 0.4s) |
 | 单个测试 | `cargo test -p peek --lib ensure_range` |
 | 增量编译耗时 | 约 10 秒,时间基本花在链接 |
 
@@ -51,7 +51,8 @@ docs/design/0001_tauri-to-gpui-migration.md, docs/design/0002_gpui-migration-pla
                             历史迁移方案,描述的是已删除的旧栈,只能当背景资料
 docs/design/0003_large-csv-workbench.md
                             一期 CSV 表格的设计稿与实现清单(含未做项)
-docs/design/prototype/      设计原型(HTML):0001 CSV 工作台、0002 标题栏与菜单栏合并
+docs/design/prototype/      设计原型(HTML):0001 CSV 工作台、0002 标题栏与菜单栏合并、
+                            0004 查找耗时(状态栏左侧「N 处匹配 · 632 ms」,已实现)
 crates/large-text-core/     纯文件引擎:零 UI、零 GPUI 依赖(edition 2021)
   src/file_reader.rs          mmap、编码检测(UTF-8/UTF-16/GBK/GB18030/BIG5…)
   src/line_indexer.rs         增量行索引
@@ -63,6 +64,7 @@ crates/peek-app/            GPUI 应用(包名 peek,edition 2024)
   src/lib.rs                  模块导出、actions! 声明、Focusable/Render
   src/app.rs                  PeekApp 全部状态 + 开文件/取窗/标签/标题 + 表格状态
   src/csv.rs                  CSV 列模型:分隔符识别、RFC 4180 切分、列宽/数字列采样、筛选条件解析
+  src/find_timing.rs          查找耗时:扫描计时、耗时格式化(纯状态,不 import GPUI)
   src/session_state.rs        工作区快照(打开的标签/编码/位置/书签/视图)与最近列表,逐行 key=value
   src/update.rs               更新引擎:latest.json、版本比较、流式下载、minisign 验签、安装器交接
   src/actions.rs              面板开关、搜索、跳转、换编码、替换 + Matcher
@@ -120,6 +122,9 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 | `list_len()` | `max(line_count, window_start + lines.len())`,即网格行数 |
 | `window_reaches_end()` | `window_start + lines.len() + 1 >= list_len()`,即"已到文末";那个 `+1` 见 §6 |
 | `busy` | 有后台读/搜/替在飞;为 `true` 时 `ensure_range` 直接返回,不叠加请求 |
+| `find_timing` | 上一轮扫描的耗时与是否在跑.**只报"结果真正上屏"的那一轮**:被新查询顶掉的扫描连耗时一起丢弃;清空查询/开新文件/换编码/替换写回都必须 `clear()`。左槽归属见 §7 的 `status_left()` |
+| `status_claim` | 状态栏左槽的平局裁决(`StatusClaim::{Selection, Search}`):两个候选都在时,谁是新动作谁占位。扫描在飞时无条件归查找 |
+| `status_left()` | 状态栏左槽的唯一决策点,返回 `StatusLeft::{Selection, Search, Message}`。视图只渲染,不自己判优先级 |
 | `searching` | 整文件扫描正在飞(`sessions` 已被 `mem::take` 进扫描);期间的新查询只记不查,由完成回调按「查询 + 两个 flag」比对后重跑。**不要**用 `busy` 兼任这个守卫:它还被开文件/换编码占用 |
 | `sessions` | `SessionStore`,按 `PathBuf` 缓存 mmap 与行索引;换编码/替换后必须 `reopen` |
 | `scroll` | `UniformListScrollHandle`(列表自绘滚动) |
@@ -192,6 +197,12 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
   - 输入即搜，**搜的就是整个文件**（`Change` 订阅 → `search_whole_file`）。没有「当前窗口」这种范围：曾经有两条搜索路径，命中数和结果列表一滚动就对不上，而 `SearchEngine` 本来就是 GB 文件能搜的前提。同一时刻只跑一个扫描（`searching`），扫描期间的新改动由完成回调处理——它拿「查询 + `case_sensitive` + `use_regex`」跟启动时比对，变过就按最新的一次重跑，所以最后一个 pattern 一定赢
   - 查找/替换是同一个条的两行，字段左边的 `find-mode` 按钮切换（图标即去向：`Replace` 表示去替换、`Search` 表示回查找）;工具栏的 `Ctrl+F`/`Ctrl+H` 只是从外面选模式。原来的「全文件」按钮已删——唯一的搜索就是全文件
   - `↑` / `↓` = `step_match` 上一个/下一个，循环;结果行点击用 `reveal_line`（不关条），只有「跳转」按钮式的 `goto_line_number` 才关;点结果行的同时把 `current_match` 指到那一行，网格与结果面板因此永远报同一个"当前命中"
+  - **耗时住在状态栏左侧,不在查找条里**。`1,284 处匹配 · 632 ms` 是一句话的两半(多少、多久),所以它接在 `status` 后面,用 `·` 连成一组(组内 7px),数字用 mono。查找条一像素都不改:放进去就要给数字留固定宽度,`↑↓` 会被推走。
+    - 只在"上屏的那一轮"报数:扫描途中改了查询/flag,完成回调走 `moved_on` 重新扫描,**旧扫描的耗时直接丢掉**,不写进状态(`views::tests::an_abandoned_scan_reports_no_duration`).
+    - 扫描中两处必须说同一句话:状态栏"查找中 · 0.42 s",查找条计数也是"查找中"(不能一边说查找中、一边把 0 命中染红成"无匹配").
+    - 耗时与命中同生共死:清空查询、开新文件、切标签、换编码、替换写回、列筛选重置,每一处 `matches.clear()` 旁边都必须有 `find_timing.clear()`;否则新文件会继承上一个文件的毫秒数(`views::tests::the_timing_line_reads_as_one_sentence`、`a_rewritten_file_drops_the_previous_duration`).
+    - 正则编译失败报"失败"且**不报耗时**:没有发生扫描,报 0 ms 会误导;那次失败也清掉旧命中。
+    - **左槽只有一个,归属由 `status_left()` 一处决定**,`StatusLeft` 三选一(选区摘要 / 查找读数 / 普通消息)。裁决不看"谁更具体",看**谁是最新动作**(`status_claim`):扫描在飞永远归查找;否则上次点单元格就归选区、上次在查找条里输入就归查找。旧规则「选区无条件优先」在表格里是致命的——点一下单元格就留下 1×1 选区,而搜索路径从不清它,于是之后每次查找都被 `已选 1 行 × 1 列` 顶掉,看起来像"查找没反应"。三处交接点必须成对:点单元格 / `select_row` → `StatusClaim::Selection`;`search_whole_file` / `_blocking` 起步 → `claim_status_for_search()`;关条时若有选区 → 还回 `Selection`,`open_panel(Panel::Find)` 时若有读数 → 再取回 `Search`(`views::tests::a_selected_cell_does_not_hide_the_scan_readout`,把 `selection_owns_status_bar` 改回恒真即失败)。
   - **当前命中必须与其它命中长得不一样**：网格里 `matches[current_match]` 的那一段画实心 `warning` 底 + `warning_foreground` 字，其余命中仍是 `theme::match_wash` 的淡底;对应行在结果面板里带 `match_line_wash`。`current_hit()` 返回 `(行号, 行内字节区间)`，网格拿它跟 `Matcher::ranges` 重算出来的区间逐字比对——**换单位（字符而非字节）会让所有命中看起来一样，而测试不点界面就发现不了**，`views::tests::the_current_hit_is_the_range_the_grid_highlights` 用行首多字节字符钉住这件事
   - `↑` / `↓` 与 `Esc` 一样在条的容器上用 `on_key_down` 先截（输入框把 `up`/`down` 绑给了 `MoveUp`/`MoveDown`）;带修饰键的箭头（`Shift+↑` 等）与「跳转」面板不截
   - `Enter` 在查询框里重跑整文件搜索（与输入时的那次扫描合流），**不**收起条也**不**走命中——改一个字符就要再按一次 Enter，收起条等于每次都得重开 `Ctrl+F`;收起只有 `Esc` 与 × ;两个 flag 开关（`Aa` / `.*`）是组件的 `Toggle`（受控 `checked(true/false)`），点击后同样触发整文件重搜，它们的 tooltip 和按钮一样由托管 tooltip 定位在触发元素正上方;裸 `div().tooltip(..)` 是 GPUI 原生 tooltip，跟着鼠标走，别用
@@ -307,6 +318,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 | 窗口/任务栏图标 | `build.rs` + `peek.rc` + `icons/icon.ico` |
 | 窗口系统描边(强调色 1px 线) | `platform/window.rs` 的 `remove_os_border`(由 `platform/mod.rs` 的 `boot` 在启动时调用) |
 | 工具栏/标签条/状态栏文案与按钮 | `views/main_view.rs`(`toolbar`/`tab_strip`/`status_bar`/`meta_text`) |
+| 查找耗时(计时、格式化、落点) | `find_timing.rs`(纯状态与格式)+ `actions.rs` 的 `search_whole_file` 计时 + `views/main_view.rs` 的 `status_bar`;`app.rs` 的 `status_bar_left()` |
 | 某个对话框的字段与交互 | `views/find_panel.rs`(只画字段)+ `actions.rs`(`open_panel`/`close_panel` 的状态机) |
 | 快捷键 | `main.rs` 的 `bind_keys` + `lib.rs` 的 `actions!` + `main_view` 的 `on_action` |
 | 取窗/滚动策略 | `app.rs` 的 `ensure_range`、`load_window`、`window_reaches_end` |
@@ -340,7 +352,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 ## 13. 改完之后的验证清单
 
 ```bash
-cargo test -p peek            # 103 项,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
+cargo test -p peek            # 120 项,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
 cargo check -p peek --bins    # 只有一个来自 Windows 增量锁文件的环境噪音警告,不应有别的
 cargo run -p peek -- <一个 20 行内的文件>   # 短文件路径:CPU 应立刻归零
 cargo run -p peek -- <一个 GB 级文件>       # 滚到末尾、跳行、搜索、替换
