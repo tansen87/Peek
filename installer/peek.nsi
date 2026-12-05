@@ -16,7 +16,6 @@ OutFile "Peek_${VERSION}_x64-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Peek"
 InstallDirRegKey HKCU "Software\Peek" "InstallDir"
 RequestExecutionLevel user
-SetShellVarContext current
 SetCompressor /SOLID lzma
 
 !define MUI_ABORTWARNING
@@ -25,6 +24,9 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_LANGUAGE "English"
 
 Section "Install"
+  ; Per-user context: $SMPROGRAMS and $DESKTOP resolve inside the user's profile.
+  ; This command is only valid inside a Section/Function.
+  SetShellVarContext current
   SetOutPath "$INSTDIR"
   File "..\target\release\peek.exe"
 
@@ -42,6 +44,7 @@ Section "Install"
 SectionEnd
 
 Section "Uninstall"
+  SetShellVarContext current
   Delete "$SMPROGRAMS\Peek\Peek.lnk"
   RMDir "$SMPROGRAMS\Peek"
   ; Installers staged by the updater are a cache, not user data; the session
