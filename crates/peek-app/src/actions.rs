@@ -199,6 +199,9 @@ impl PeekApp {
           this.sessions = outcome.0;
           this.searching = false;
           this.busy = false;
+          // The scan just built an exact offset→line table; the tab still holds
+          // the estimate it was opened with.
+          this.sync_exact_line_count();
           let pattern = this.query.read(cx).value().to_string();
           let moved_on =
             pattern != scanned || this.case_sensitive != case_sensitive || this.use_regex != use_regex;
@@ -270,6 +273,8 @@ impl PeekApp {
     );
     let elapsed = started.elapsed();
     self.sessions = sessions;
+    // Same reason as the async path: the scan left an exact table behind.
+    self.sync_exact_line_count();
 
     match result {
       Ok((total, matches)) => {

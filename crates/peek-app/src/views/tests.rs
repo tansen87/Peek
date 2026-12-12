@@ -805,6 +805,53 @@ NEEDLE
 }
 
 #[gpui_kit::test]
+fn a_search_on_a_big_file_replaces_the_estimated_line_count(cx: &mut TestAppContext) {
+  let dir = temp_dir();
+  let path = dir.path().join("wide.log");
+  // Over 10 MB with 10x different line widths: the shape where the sparse index
+  // estimates line numbers thousands of rows away from the truth.
+  let mut body = String::with_capacity(12 << 20);
+  for i in 0..100_000usize {
+    body.push_str(&format!("narrow {i:06} {}\n", "a".repeat(40)));
+  }
+  for i in 0..10_000usize {
+    let hit = i % 2_000 == 0;
+    body.push_str(&format!(
+      "wide {i:06} {}{}\n",
+      "b".repeat(570),
+      if hit { " needle" } else { "" }
+    ));
+  }
+  std::fs::write(&path, &body).unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+  let opened = app.read_with(&mut cx, |app, _| {
+    app.active_tab().map(|tab| tab.line_count).unwrap_or(0)
+  });
+  assert_ne!(opened, 110_001, "a sparse index cannot know the real count");
+
+  app.update_in(&mut cx, |app, window, cx| {
+    app
+      .query
+      .update(cx, |state, cx| state.set_value("needle", window, cx));
+    app.case_sensitive = true;
+  });
+  app.update(&mut cx, |app, cx| app.search_whole_file_blocking(cx).ok());
+
+  app.update(&mut cx, |app, _| {
+    let hits: Vec<usize> = app.matches.iter().map(|m| m.line_number).collect();
+    assert_eq!(hits, vec![100_001, 102_001, 104_001, 106_001, 108_001]);
+    assert_eq!(
+      app.active_tab().map(|tab| tab.line_count),
+      Some(110_001),
+      "the search's exact table replaces the estimate the tab opened with"
+    );
+  });
+  teardown(&mut cx);
+}
+
+#[gpui_kit::test]
 fn search_supports_regex(cx: &mut TestAppContext) {
   let dir = temp_dir();
   let path = dir.path().join("regex.txt");

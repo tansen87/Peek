@@ -9,7 +9,7 @@
 > 2. 新增/删除模块、改变不变量、修掉一个坑 → 同步改这里,并写上是哪个测试盯着的.
 > 3. 不写教程,不写营销语.读者是模型,它只需要边界条件.
 >
-> 最后同步:2026-12-12(gpui-kit 升到 0.13 → 开窗改异步、工具链下限提到 rustc 1.100;搜索结束归还驻留页 `mem::trim_working_set`;`cargo test -p peek` 119 lib + 1 集成全绿时的状态).
+> 最后同步:2026-12-12(gpui-kit 升到 0.13 → 开窗改异步、工具链下限提到 rustc 1.100;搜索结束归还驻留页 `mem::trim_working_set`;`cargo test -p peek` 121 lib + 1 集成全绿时的状态).
 
 ---
 
@@ -32,7 +32,7 @@ Peek 是一个 Windows 桌面大文件文本查看器(GB 级日志),单个 GPUI 
 | 运行(开发) | `cargo run -p peek` |
 | 带文件启动 | `cargo run -p peek -- "D:\logs\big.log"` |
 | 开日志 | `RUST_LOG=debug cargo run -p peek`(bash)/ `$env:RUST_LOG="debug"`(PowerShell) |
-| 全部测试 | `cargo test -p peek`(119 lib + 1 集成,约 0.5s) |
+| 全部测试 | `cargo test -p peek`(121 lib + 1 集成,约 0.5s) |
 | 单个测试 | `cargo test -p peek --lib ensure_range` |
 | 增量编译耗时 | 约 10 秒,时间基本花在链接 |
 
@@ -57,6 +57,7 @@ docs/design/prototype/      设计原型(HTML):0001 CSV 工作台、0002 标题�
 crates/large-text-core/     纯文件引擎:零 UI、零 GPUI 依赖(edition 2021)
   src/file_reader.rs          mmap、编码检测(UTF-8/UTF-16/GBK/GB18030/BIG5…)
   src/line_indexer.rs         增量行索引
+  src/block_index.rs          精确分块行索引(32KB/块):offset → 行号不靠估算,搜索计数时顺路产出
   src/search_engine.rs        多线程搜索
   src/replacer.rs             流式替换
   src/encoding_utils.rs       UTF-16 换行判定等
@@ -156,6 +157,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 - `line_count()` 把**结尾换行之后的位置也算一行**:20 行文本 → 21.而 `get_lines` 在文件末尾没有字节可读,**不会**造出那一行.所以"整文件都在一个窗口里"时 `lines.len()` 合法地比 `line_count` 少 1.
 - 这是**故意的既有契约**,被两处测试钉着:`text_ops::tests::get_lines_*`("only the lines that exist come back")与 `views::tests::opens_a_file_into_the_grid`(断言 `line_count == 41` 但 `lines.len() == 40`).**不要为了"对齐"去给 `get_lines` 补空行**,那会让上述测试和 `list_len()` 语义同时崩.
 - 上面那条不成对的 1 行,正是历史 bug 的源头(§9 坑 2),守卫写在 `ensure_range` 里,不在引擎里.
+- **某一个字节偏移是第几行,只能问 `BlockIndex`**(见 §9 坑 14).`LineIndexer` 在 10MB 以上是稀疏采样,`find_line_at_offset` 就是 `offset / avg_line_length`:行宽不一致时会偏几万行,而且误差一路继承下去.`text_ops::search_file` 的计数 pass 顺路产出块表(32KB/块)挂到 `FileSession` 上,搜索结果与 `line_count()` 都从它取;`count_lines_accurate` 只剩"表还没建好"这一条退路.
 - 替换走 `text_ops::replace_text` → `session::perform_streaming_replace`:逐行读写临时文件、`.bak` 兜底、原子改名;**行**是匹配单位,正则不跨行;`use_regex=true` 时在 `perform_streaming_replace` 里编译一次 `Regex` 并在每行上跑 `replace_all`/`replace`.
 
 ---
@@ -298,6 +300,12 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 → 守卫:`text_ops::search_file` 的两个出口(0 命中提前返回、正常返回)各调一次 `mem::trim_working_set()`(`EmptyWorkingSet`).页之后从 standby 软故障回来,不读磁盘,所以滚动不会卡.
 → **无测试**:工作集是进程级 OS 状态,`cargo test` 摸不到.回归方式是真跑一次 `cargo run -p peek`,搜一个大文件,再看任务管理器;删掉那次调用,内存立刻回到"只增不减".连带结论:**别把整文件扫描塞进会长期驻留的会话里**,统计类功能(已删的列统计)就是踩这个才删的.
 
+**坑 14:大文件的搜索结果行号比真实行号小几万,而且越往后偏得越多.**
+`LineIndexer::index_file` 只在 ≤10MB 时建全量索引,更大就走 `sparse_sample_index`:只记"每 10MB 一个采样点",行号靠 `find_line_at_offset` 的 `offset / avg_line_length` 估.`count_lines_accurate` 拿这个估算当**起点**再从估算位置数换行,于是误差不是局部抖动,而是从第一次偏差开始整段继承——搜索面板、结果行点击、状态栏总行数全跟着错.实测 24MB 文件(前 12MB 行宽 50B、后 12MB 行宽 500B):偏移 13,631,488 处真实行号 243,262,估算 149,946,**差 93,316 行**.测试抓不到是因为所有用例都小于 10MB,走的是全量索引.
+→ 守卫:`large-text-core/src/block_index.rs` 的 `BlockIndex`(32KB/块,块首累计行号),由 `search_engine::count_matches` 在本来就有的全文件扫描里顺路统计,`search_file` 组装后挂进 `FileSession`;`line_at`/`line_from` 二选一,`line_count()` 也改读它.`count_lines_accurate` 退回"表还没建好"的兜底.
+→ 测试:`text_ops::tests::search_reports_true_line_numbers_on_a_file_too_big_to_index`(12MB 宽窄混排,逐行核对行号并核对总数 110,001)、`views::tests::a_search_on_a_big_file_replaces_the_estimated_line_count`(改前 `tab.line_count` 是估算,改后是精确值)、`block_index` 的 5 个单测(跨块边界、UTF-16、前进游标).把 `block_index` 从 `search_file` 里摘掉,前两条立即失败.
+→ 注意:`BlockIndex` 只在"计数 pass 覆盖了全部块"时才组装,部分覆盖一律丢弃——半张表看起来精确,比没有表更危险.
+
 ---
 
 ## 10. 代码风格硬约束
@@ -361,7 +369,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 ## 13. 改完之后的验证清单
 
 ```bash
-cargo test -p peek            # 119 lib + 1 集成,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
+cargo test -p peek            # 121 lib + 1 集成,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
 cargo check -p peek --bins    # 不应有警告(profile 里的失效 package 项也算)
 cargo run -p peek -- <一个 20 行内的文件>   # 短文件路径:CPU 应立刻归零
 cargo run -p peek -- <一个 GB 级文件>       # 滚到末尾、跳行、搜索、替换

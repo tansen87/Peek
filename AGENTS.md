@@ -4,7 +4,7 @@
 
 本文件只写两件事:不知道就会出事 / 会白跑一遍的硬约束,以及"想改 X 该读哪"。冲突时以 `docs/index.md` 为准-它是权威上下文,本文件是它的门禁摘要。
 
-> 最后校验:2026-12-12。`cargo test -p peek` = 119 个 lib 测试 + 1 个集成测试(`crates/peek-app/tests/probe_min.rs`),约 0.5s 全绿;`cargo build -p peek --bins` 无告警。
+> 最后校验:2026-12-12。`cargo test -p peek` = 121 个 lib 测试 + 1 个集成测试(`crates/peek-app/tests/probe_min.rs`),约 0.5s 全绿;`cargo build -p peek --bins` 无告警。
 
 ---
 
@@ -29,7 +29,7 @@
 rustc --version                          # 必须 ≥ 1.100,否则 cargo 在解析期就拒绝
 cargo run -p peek                        # 空窗口
 cargo run -p peek -- "D:\logs\big.log"   # 顺带打开一个文件
-cargo test -p peek                       # 119 + 1 项,约 0.5s;卡住 = 又 livelock 了
+cargo test -p peek                       # 121 + 1 项,约 0.5s;卡住 = 又 livelock 了
 cargo test -p peek --lib ensure_range    # 单个用例按名字过滤
 cargo check -p peek --bins               # 不应有警告(含 profile 里的失效 package 项)
 RUST_LOG=peek=debug cargo run -p peek    # 开日志
@@ -45,6 +45,7 @@ RUST_LOG=peek=debug cargo run -p peek    # 开日志
 |---|---|
 | `crates/large-text-core/src/file_reader.rs` | mmap、编码检测(UTF-8/UTF-16/GBK/GB18030/BIG5…) |
 | `crates/large-text-core/src/line_indexer.rs` / `search_engine.rs` / `replacer.rs` | 增量行索引 / 多线程搜索 / 流式替换 |
+| `crates/large-text-core/src/block_index.rs` | **精确**的 32KB 分块行索引:`offset → 行号`不靠估算,搜索的计数pass 顺路产出 |
 | `crates/peek-app/src/main.rs` | 进程入口:日志、窗口、**键位表**(`KeyBinding`)、托盘、`QuitMode::LastWindowClosed` |
 | `crates/peek-app/src/lib.rs` | 模块导出、`actions!` 声明 |
 | `crates/peek-app/src/app.rs` | `PeekApp`-**唯一状态持有者**,开文件/取窗/标签/表格状态 |
@@ -80,6 +81,7 @@ RUST_LOG=peek=debug cargo run -p peek    # 开日志
 12. 非测试代码不 `unwrap()`、也不 `expect()`(开窗失败也只 `log::error!` 后返回);错误用 `anyhow::Result`;加依赖前先问(现在只有 gpui-kit、tray-icon、png、encoding_rs(_io)、regex、log、env_logger、anyhow、windows/raw-window-handle,以及更新链路的 serde/serde_json/semver/minisign-verify/ureq)。
 13. **更新公钥与清单地址是编译期常量。** `update.rs` 的 `UPDATE_PUBKEY` / `UPDATE_ENDPOINTS` 不接受设置项或环境变量:能改配置就能让应用接受任意安装包。发布私钥只放 CI secret(`PEEK_MINISIGN_KEY`),绝不进仓库。
 14. **开窗是异步的**(gpui-kit 0.13 起)。`gpui_kit::open_window` 返回 `Task<Result<(AnyWindowHandle, Entity<V>)>>`,0.11 那个同步 `Result` 已经删除,`Task` 上也没有 `expect`。启动顺序(boot、托盘、启动文件)因此整段在 `main.rs` 的 `cx.spawn(async move |cx| …)` 里;要在同步位置拿到窗口,只能像 `views::tests::boot()` 那样把 `(window.window_handle(), view)` 塞进 `Rc<RefCell<_>>`、由 build 闭包回填。**测试里禁止对 `Task` 用 `block_on`**:测试调度器会 `panic!("Parking forbidden")`,要么 tick 循环等,要么走 `settle()`。
+15. **行号只能来自 `BlockIndex`,不要退回 `LineIndexer` 的估算。** 10MB 以上 `LineIndexer` 只有稀疏采样,`find_line_at_offset` 就是 `offset / avg_line_length`;行宽一变,搜索结果能偏几万行(实测 24MB 文件偏 9.3 万行)。搜索的计数 pass 顺路产出块表并挂在会话上,`count_lines_accurate` 只是"表还没建好"时的退路。改搜索/取窗/跳行时别绕过它。
 
 ---
 
@@ -117,7 +119,7 @@ RUST_LOG=peek=debug cargo run -p peek    # 开日志
 ## 7. 改完
 
 ```bash
-cargo test -p peek           # 119 + 1 项全绿,约 0.5s;挂住或超时就是又 livelock 了
+cargo test -p peek           # 121 + 1 项全绿,约 0.5s;挂住或超时就是又 livelock 了
 cargo check -p peek --bins   # 不应有警告
 ```
 

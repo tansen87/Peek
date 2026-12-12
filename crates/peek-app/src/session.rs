@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use encoding_rs::Encoding;
 use encoding_rs_io::DecodeReaderBytesBuilder;
 
+use large_text_core::block_index::BlockIndex;
 use large_text_core::encoding_utils::is_utf16_newline;
 use large_text_core::file_reader::FileReader;
 use large_text_core::line_indexer::LineIndexer;
@@ -61,11 +62,32 @@ impl SearchMatch {
 pub struct FileSession {
   pub reader: Arc<FileReader>,
   pub indexer: Arc<Mutex<LineIndexer>>,
+  /// Exact offset → line table, once something has built it (a search collects
+  /// it for free; `create_session` leaves it empty so opening stays cheap).
+  block_index: Arc<Mutex<Option<Arc<BlockIndex>>>>,
 }
 
 impl FileSession {
+  /// Prefer the exact table: `LineIndexer` only keeps every line start below
+  /// 10 MB, above that it estimates from an average line length, which is wrong
+  /// by tens of thousands of lines as soon as line widths vary.
   pub fn line_count(&self) -> usize {
+    if let Ok(guard) = self.block_index.lock() {
+      if let Some(index) = guard.as_ref() {
+        return index.total_lines();
+      }
+    }
     self.indexer.lock().map(|i| i.total_lines()).unwrap_or(0)
+  }
+
+  pub fn set_block_index(&self, index: Arc<BlockIndex>) {
+    if let Ok(mut guard) = self.block_index.lock() {
+      *guard = Some(index);
+    }
+  }
+
+  pub fn block_index(&self) -> Option<Arc<BlockIndex>> {
+    self.block_index.lock().ok().and_then(|guard| guard.clone())
   }
 }
 
@@ -147,6 +169,7 @@ pub fn create_session(path: &Path, encoding: Option<&str>) -> anyhow::Result<Fil
   Ok(FileSession {
     reader: Arc::new(reader),
     indexer: Arc::new(Mutex::new(indexer)),
+    block_index: Arc::new(Mutex::new(None)),
   })
 }
 

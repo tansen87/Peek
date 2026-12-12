@@ -1,4 +1,6 @@
+use crate::block_index::{count_newlines, BLOCK_SIZE};
 use crate::file_reader::FileReader;
+use encoding_rs::{UTF_16BE, UTF_16LE};
 use regex::Regex;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -26,6 +28,15 @@ pub struct ChunkSearchResult {
     pub matches: Vec<SearchResult>,
 }
 
+/// Newline counts for a run of fixed-size blocks, in file order.
+///
+/// Collected during the count pass — which already reads every byte — so the
+/// line numbers a search reports are exact without a second sweep over the file.
+pub struct BlockCounts {
+    pub first_block: u32,
+    pub counts: Vec<u32>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SearchType {
     Count,
@@ -35,6 +46,7 @@ pub enum SearchType {
 pub enum SearchMessage {
     ChunkResult(ChunkSearchResult),
     CountResult(usize),
+    BlockCounts(BlockCounts),
     Done(SearchType),
     Error(String),
 }
@@ -115,21 +127,29 @@ impl SearchEngine {
             (available - reserved).max(1)
         };
 
-        let chunk_size = file_len.div_ceil(num_threads);
+        // Blocks, not arbitrary byte ranges: the same pass collects per-block
+        // newline counts, and those only add up to a usable index when every
+        // block is owned by exactly one worker.
+        let blocks = file_len.div_ceil(BLOCK_SIZE);
+        let blocks_per_thread = blocks.div_ceil(num_threads).max(1);
+
         let query_len = self.query.len();
         let overlap = query_len.saturating_sub(1).max(1000);
 
         let regex = self.regex.clone();
+        let encoding = reader.encoding();
+        let is_utf16 = encoding.name() == UTF_16LE.name() || encoding.name() == UTF_16BE.name();
+        let is_utf16le = encoding.name() == UTF_16LE.name();
 
         thread::spawn(move || {
             let mut handles = vec![];
 
             for i in 0..num_threads {
-                let thread_start = i * chunk_size;
-                if thread_start >= file_len {
+                let first_block = i * blocks_per_thread;
+                if first_block >= blocks {
                     break;
                 }
-                let thread_end = (thread_start + chunk_size).min(file_len);
+                let last_block = ((i + 1) * blocks_per_thread).min(blocks);
 
                 let reader_clone = reader.clone();
                 let tx_clone = tx.clone();
@@ -137,51 +157,56 @@ impl SearchEngine {
                 let cancel_token_clone = cancel_token.clone();
 
                 let handle = thread::spawn(move || {
-                    if let Some(regex) = regex_clone {
-                        let mut pos = thread_start;
-                        // Process in smaller batches to avoid high memory usage
-                        const BATCH_SIZE: usize = 4 * 1024 * 1024; // 4MB
-                        let mut local_count = 0;
+                    let Some(regex) = regex_clone else {
+                        let _ = tx_clone.send(SearchMessage::Error("Invalid regex".to_string()));
+                        return;
+                    };
 
-                        while pos < thread_end {
+                    let mut counts = Vec::with_capacity(last_block - first_block);
+                    let mut local_count = 0;
+
+                    for block in first_block..last_block {
+                        if cancel_token_clone.load(Ordering::Relaxed) {
+                            return;
+                        }
+
+                        let block_start = block * BLOCK_SIZE;
+                        let block_end = ((block + 1) * BLOCK_SIZE).min(file_len);
+                        // Overlap catches matches crossing the seam; only matches
+                        // *starting* in the block are counted here.
+                        let read_end = (block_end + overlap).min(file_len);
+
+                        let chunk_bytes = reader_clone.get_bytes(block_start, read_end);
+                        counts.push(count_newlines(
+                            &chunk_bytes[..block_end - block_start],
+                            is_utf16,
+                            is_utf16le,
+                        ) as u32);
+
+                        let chunk_text = match std::str::from_utf8(chunk_bytes) {
+                            Ok(t) => t.to_string(),
+                            Err(_) => {
+                                let (cow, _, _) = reader_clone.encoding().decode(chunk_bytes);
+                                cow.into_owned()
+                            }
+                        };
+
+                        for mat in regex.find_iter(&chunk_text) {
                             if cancel_token_clone.load(Ordering::Relaxed) {
                                 return;
                             }
-
-                            let batch_end = (pos + BATCH_SIZE).min(thread_end);
-                            // Add overlap to catch matches crossing batch boundaries
-                            let read_end = (batch_end + overlap).min(file_len);
-
-                            let chunk_bytes = reader_clone.get_bytes(pos, read_end);
-                            let chunk_text = match std::str::from_utf8(chunk_bytes) {
-                                Ok(t) => t.to_string(),
-                                Err(_) => {
-                                    let (cow, _, _) = reader_clone.encoding().decode(chunk_bytes);
-                                    cow.into_owned()
-                                }
-                            };
-
-                            for mat in regex.find_iter(&chunk_text) {
-                                if cancel_token_clone.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                let match_start = mat.start();
-                                let absolute_start = pos + match_start;
-
-                                // Only accept matches starting in [pos, batch_end)
-                                if absolute_start >= batch_end {
-                                    continue;
-                                }
-
-                                local_count += 1;
+                            if block_start + mat.start() >= block_end {
+                                continue;
                             }
-
-                            pos = batch_end;
+                            local_count += 1;
                         }
-                        let _ = tx_clone.send(SearchMessage::CountResult(local_count));
-                    } else {
-                        let _ = tx_clone.send(SearchMessage::Error("Invalid regex".to_string()));
                     }
+
+                    let _ = tx_clone.send(SearchMessage::CountResult(local_count));
+                    let _ = tx_clone.send(SearchMessage::BlockCounts(BlockCounts {
+                        first_block: first_block as u32,
+                        counts,
+                    }));
                 });
                 handles.push(handle);
             }

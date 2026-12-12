@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::Arc;
 
+use large_text_core::block_index::{BlockIndex, BLOCK_SIZE};
 use large_text_core::encoding_utils::is_utf16_newline;
 use large_text_core::search_engine::{SearchEngine, SearchMessage, SearchType};
 
@@ -160,8 +161,8 @@ pub fn search_file(
   page_size: usize,
 ) -> anyhow::Result<(usize, Vec<crate::session::SearchMatch>)> {
   let session = sessions.get_or_create(path, None)?;
-  let reader = session.reader;
-  let indexer = session.indexer;
+  let reader = session.reader.clone();
+  let indexer = session.indexer.clone();
 
   let mut engine = SearchEngine::new();
   engine.set_query(query.to_string(), use_regex, case_sensitive);
@@ -171,14 +172,39 @@ pub fn search_file(
 
   engine.count_matches(reader.clone(), tx, cancel_token.clone());
 
+  // The count pass already reads every byte, so it also reports how many
+  // newlines each block holds. Assembling those into a prefix table gives exact
+  // offset → line numbers for free; without it a hit on a file over 10 MB
+  // inherits the sparse index's guess (off by tens of thousands of lines).
+  let blocks = reader.len().div_ceil(BLOCK_SIZE);
+  let mut block_counts = vec![0u32; blocks];
+  let mut covered = 0usize;
   let mut total_matches = 0;
   for msg in rx.iter() {
     match msg {
       SearchMessage::CountResult(count) => total_matches += count,
+      SearchMessage::BlockCounts(counts) => {
+        let first = counts.first_block as usize;
+        let end = first + counts.counts.len();
+        if end <= blocks && counts.counts.len() == end - first {
+          block_counts[first..end].copy_from_slice(&counts.counts);
+          covered += counts.counts.len();
+        }
+      }
       SearchMessage::Done(SearchType::Count) => break,
       SearchMessage::Error(e) => anyhow::bail!(e),
       _ => {}
     }
+  }
+
+  // A partial table would look exact and be wrong, so it is dropped entirely.
+  let block_index = if covered == blocks {
+    BlockIndex::from_block_counts(reader.len(), reader.encoding(), &block_counts).map(Arc::new)
+  } else {
+    None
+  };
+  if let Some(index) = block_index.as_ref() {
+    session.set_block_index(index.clone());
   }
 
   if total_matches == 0 {
@@ -193,12 +219,25 @@ pub fn search_file(
   engine.fetch_matches(reader.clone(), tx2, start_offset, page_size, cancel_token);
 
   let mut matches = Vec::new();
+  // Hits arrive in file order, so each block is scanned once instead of once
+  // per hit.
+  let mut previous_line: Option<(usize, usize)> = None;
   for msg in rx2.iter() {
     match msg {
       SearchMessage::ChunkResult(chunk) => {
         for result in chunk.matches {
           let (line_start, line_end) = scan_line_from_offset(&reader, result.byte_offset);
-          let line_num = count_lines_accurate(&indexer, &reader, line_start);
+          let line_num = match block_index.as_ref() {
+            Some(index) => {
+              let line = match previous_line {
+                Some(previous) => index.line_from(&reader, previous, line_start),
+                None => index.line_at(&reader, line_start),
+              };
+              previous_line = Some((line_start, line));
+              line
+            }
+            None => count_lines_accurate(&indexer, &reader, line_start),
+          };
           matches.push(crate::session::SearchMatch {
             line_number: line_num + 1,
             line_content: reader.get_chunk(line_start, line_end),
@@ -580,5 +619,62 @@ NEEDLE");
 
     let lines = read_lines_at_offsets(&mut sessions, &path, None, &rows.offsets).unwrap();
     assert_eq!(lines, vec!["1,上海", "3,上海"]);
+  }
+
+  /// 12 MB of narrow lines followed by 6 MB of wide ones, with `needle` on nine
+  /// known lines. The widths differ by 10x on purpose: `LineIndexer` keeps a
+  /// full index only below 10 MB and estimates the rest as `offset /
+  /// avg_line_length`, which drifts hardest exactly here.
+  fn wide_and_narrow_file() -> (tempfile::NamedTempFile, PathBuf, Vec<usize>) {
+    let mut body = String::with_capacity(12 << 20);
+    let mut expected: Vec<usize> = Vec::new();
+    let mut line_no = 0usize;
+
+    for i in 0..110_000usize {
+      line_no += 1;
+      let hit = i % 30_000 == 0;
+      if hit {
+        expected.push(line_no);
+      }
+      body.push_str(&format!("narrow {i:06} "));
+      body.push_str(&"a".repeat(40));
+      body.push_str(if hit { " needle" } else { " filler" });
+      body.push('\n');
+    }
+    for i in 0..10_000usize {
+      line_no += 1;
+      let hit = i % 2_000 == 0;
+      if hit {
+        expected.push(line_no);
+      }
+      body.push_str(&format!("wide {i:06} "));
+      body.push_str(&"b".repeat(580));
+      body.push_str(if hit { " needle" } else { " filler" });
+      body.push('\n');
+    }
+
+    let (file, path) = temp_file(&body);
+    (file, path, expected)
+  }
+
+  #[test]
+  fn search_reports_true_line_numbers_on_a_file_too_big_to_index() {
+    let (_file, path, expected) = wide_and_narrow_file();
+    let mut sessions = SessionStore::new();
+    let info = open_file(&mut sessions, &path, None).unwrap();
+    let estimate = info.line_count;
+
+    let (total, matches) = search_file(&mut sessions, &path, "needle", true, false, 1, 200).unwrap();
+
+    assert_eq!(total, expected.len(), "every hit is counted exactly once");
+    let seen: Vec<usize> = matches.iter().map(|m| m.line_number).collect();
+    assert_eq!(seen, expected, "a hit's line number must be its real line number");
+
+    // The same pass leaves an exact table, so the total stops being the sparse
+    // index's guess: 120,000 newline-terminated lines report +1 (`line_count`'s
+    // contract, see docs/index.md §6).
+    let session = sessions.get(&path).unwrap();
+    assert_eq!(session.line_count(), 120_001, "the exact total replaces the estimate");
+    assert_ne!(estimate, session.line_count(), "opening alone could only estimate");
   }
 }

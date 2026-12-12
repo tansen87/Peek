@@ -623,6 +623,25 @@ impl PeekApp {
     }
   }
 
+  /// Refresh the tab's cached line count after something built an exact index.
+  ///
+  /// `FileInfo.line_count` is captured when the file opens, which for anything
+  /// over 10 MB is the sparse index's estimate. The first search leaves an exact
+  /// table behind, so the status bar and the "jump to line" clamp should stop
+  /// quoting the estimate.
+  pub fn sync_exact_line_count(&mut self) {
+    let Some(path) = self.active_path().map(|p| p.to_path_buf()) else {
+      return;
+    };
+    let Some(session) = self.sessions.get(&path) else {
+      return;
+    };
+    let total = session.line_count();
+    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == path) {
+      tab.line_count = total;
+    }
+  }
+
   /// Bring `line` (1-based) into view, loading its window if the list has
   /// scrolled away from it, and leave the open panel alone.
   ///
