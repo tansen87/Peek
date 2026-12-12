@@ -126,8 +126,8 @@ cargo test -p peek --lib ensure_range     # 按名字过滤单个用例
 先改 `crates/peek-app/Cargo.toml` 的 `version`,再推一个与它完全一致的 tag:
 
 ```bash
-git tag v0.1.1
-git push origin v0.1.1
+git tag v0.1.2
+git push origin v0.1.2
 ```
 
 `.github/workflows/release.yml` 会跑测试、构建 release、用 NSIS 打安装包、minisign 签名,并发布

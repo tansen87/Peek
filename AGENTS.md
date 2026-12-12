@@ -133,7 +133,7 @@ cargo check -p peek --bins   # 不应有警告
 
 1. 改 `crates/peek-app/Cargo.toml` 的 `version`(必须与 tag 去掉 `v` 后完全一致,CI 会拒绝不匹配);
 2. 仓库 secret 里放 `PEEK_MINISIGN_KEY`(本机 `%USERPROFILE%\.peek\release\peek-minisign.key` 的内容,勿提交);
-3. `git tag v0.1.1 && git push origin v0.1.1`,工作流产出 `Peek_<版本>_x64-setup.exe`、`.minisig` 和 `latest.json`;
+3. `git tag v0.1.2 && git push origin v0.1.2`,工作流产出 `Peek_<版本>_x64-setup.exe`、`.minisig` 和 `latest.json`;
 4. 应用内「检查更新」走 `https://github.com/tansen87/Peek/releases/latest/download/latest.json`。
 
 ---

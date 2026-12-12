@@ -4234,7 +4234,7 @@ dependencies = [
 
 [[package]]
 name = "large-text-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "encoding_rs",
@@ -5432,7 +5432,7 @@ dependencies = [
 
 [[package]]
 name = "peek"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "embed-resource",
