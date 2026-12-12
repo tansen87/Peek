@@ -2,7 +2,7 @@
 name = "peek"
 version = "0.1.1"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.100"
 description = "Peek - a fast large-text viewer"
 license = "MIT"
 default-run = "peek"
@@ -16,7 +16,7 @@ name = "peek"
 path = "src/main.rs"
 
 [dependencies]
-gpui-kit = "0.11"
+gpui-kit = "0.13.0"
 anyhow = { workspace = true }
 encoding_rs = { workspace = true }
 encoding_rs_io = "0.1.7"
@@ -41,10 +41,10 @@ embed-resource = "3.0"
 
 [dev-dependencies]
 tempfile = { workspace = true }
-gpui-kit = { version = "0.11", features = ["test-support"] }
+gpui-kit = { version = "0.13.0", features = ["test-support"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = [
+windows = { version = "0.62.2", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_System_ProcessStatus",

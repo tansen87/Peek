@@ -57,46 +57,62 @@ fn main() {
       ]);
 
       let bounds = Bounds::centered(None, size(px(960.), px(680.)), cx);
-      let (handle, view) = gpui_kit::open_window(
-        WindowOptions {
-          window_bounds: Some(WindowBounds::Windowed(bounds)),
-          // 840×660 was the Tauri minimum; this window starts a little wider
-          // because a log line is longer than a dialog, and shrinks no further
-          // than the point where the gutter and the toolbar both still fit.
-          window_min_size: Some(size(px(560.), px(400.))),
-          // The app draws its own title bar (see `title_bar` in main_view):
-          // `appears_transparent` makes the Windows backend skip the
-          // non-client title area, which is one 36px row for the document, the
-          // actions, the two dropdowns and the window buttons. The frame stays,
-          // so the edges still resize the window.
-          titlebar: Some(TitlebarOptions {
-            title: Some("Peek".into()),
-            appears_transparent: true,
-            ..Default::default()
-          }),
-          app_id: Some("com.tansen.peek".into()),
+      let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        // 840×660 was the Tauri minimum; this window starts a little wider
+        // because a log line is longer than a dialog, and shrinks no further
+        // than the point where the gutter and the toolbar both still fit.
+        window_min_size: Some(size(px(560.), px(400.))),
+        // The app draws its own title bar (see `title_bar` in main_view):
+        // `appears_transparent` makes the Windows backend skip the
+        // non-client title area, which is one 36px row for the document, the
+        // actions, the two dropdowns and the window buttons. The frame stays,
+        // so the edges still resize the window.
+        titlebar: Some(TitlebarOptions {
+          title: Some("Peek".into()),
+          appears_transparent: true,
           ..Default::default()
-        },
-        cx,
-        |window, cx| cx.new(|cx| PeekApp::new(window, cx)),
-      )
-      .expect("failed to open the main window");
+        }),
+        app_id: Some("com.tansen.peek".into()),
+        ..Default::default()
+      };
 
-      peek::platform::boot(handle, view.clone(), cx);
+      // gpui-kit 0.13 opens windows asynchronously: the handle only exists once
+      // the platform has created it. Everything that needs that handle — the
+      // close hook, the tray, the first paint work — therefore runs in the task
+      // that resolves it, not here.
+      cx.spawn(async move |cx| {
+        let opened = cx.update(|cx| {
+          gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| PeekApp::new(window, cx)))
+        });
+        let (handle, view) = match opened.await {
+          Ok(opened) => opened,
+          // Nothing is on screen to report this, so the log is the only record.
+          Err(e) => {
+            log::error!("failed to open the main window: {e}");
+            return;
+          }
+        };
 
-      // Defer the startup file until after the first frame, so the window has a
-      // surface before a large memory map lands.
-      cx.defer(move |cx| {
-        if let Some(path) = peek::platform::take_pending_path(&view, cx) {
-          let _ = handle.update(cx, |_, window, cx| {
-            view.update(cx, |app, cx| app.open_path(path, window, cx));
+        cx.update(|cx| {
+          peek::platform::boot(handle, view.clone(), cx);
+
+          // Defer the startup file until after the first frame, so the window
+          // has a surface before a large memory map lands.
+          cx.defer(move |cx| {
+            if let Some(path) = peek::platform::take_pending_path(&view, cx) {
+              let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |app, cx| app.open_path(path, window, cx));
+              });
+            } else {
+              // No command-line file: put back the workspace from last time.
+              let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |app, cx| app.restore_session(window, cx));
+              });
+            }
           });
-        } else {
-          // No command-line file: put back the workspace from last time.
-          let _ = handle.update(cx, |_, window, cx| {
-            view.update(cx, |app, cx| app.restore_session(window, cx));
-          });
-        }
-      });
+        });
+      })
+      .detach();
     });
 }

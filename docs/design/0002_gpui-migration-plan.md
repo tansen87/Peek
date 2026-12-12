@@ -1,5 +1,7 @@
 # GPUI 迁移执行计划（基于 `tauri-to-gpui-migration.md`）
 
+> ⚠️ **历史文档（2026-11 的执行计划）。** 里面的工具链与依赖事实（`rustc 1.95.0`、`gpui-kit 0.11`）是当时的快照。**现状以 [`../index.md`](../index.md) 为准**：`rustc ≥ 1.100`、gpui-kit 0.13、开窗异步。M0–M3 已完成，本文只作回顾。
+
 ## 目标
 
 按 `docs/tauri-to-gpui-migration.md` 的 M0-M3 落地 `crates/peek-app`：`large-text-core` 零改动复用、8 个 tauri command 降为普通 Rust 函数、React 视图层重写为 GPUI 视图,并补齐托盘 / 关闭到托盘 / 打包三处系统集成.同时用 `unslop` 的工艺标准约束新 UI,避免把「AI 味」带进原生界面.

@@ -11,8 +11,8 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-  AppContext as _, Bounds, Entity, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
-  px, size,
+  AppContext as _, Bounds, Entity, TaskExt as _, TestAppContext, VisualTestContext, WindowBounds,
+  WindowOptions, px, size,
 };
 
 use crate::app::{Panel, PeekApp, StatusLeft, TitleMenu};
@@ -27,8 +27,14 @@ use gpui_kit::assets::IconName as UiIcon;
 /// with "component window state is missing".
 fn boot(cx: &mut TestAppContext) -> (Entity<PeekApp>, VisualTestContext) {
   cx.update(gpui_kit::init);
-  let mut built: Option<Entity<PeekApp>> = None;
-  let handle = cx.update(|cx| {
+  // `open_window` is asynchronous: the build closure runs after the call
+  // returns, so the window and the view come back through a shared slot and the
+  // dispatcher is ticked until it is filled. Blocking on the task itself is not
+  // an option — the test scheduler forbids parking.
+  let built: std::rc::Rc<std::cell::RefCell<Option<(gpui_kit::AnyWindowHandle, Entity<PeekApp>)>>> =
+    Default::default();
+  let slot = built.clone();
+  cx.update(|cx| {
     gpui_kit::open_window(
       WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -38,17 +44,26 @@ fn boot(cx: &mut TestAppContext) -> (Entity<PeekApp>, VisualTestContext) {
         ..Default::default()
       },
       cx,
-      |window, cx| {
+      move |window, cx| {
         let app = cx.new(|cx| PeekApp::new(window, cx));
-        built = Some(app.clone());
+        *slot.borrow_mut() = Some((window.window_handle(), app.clone()));
         app
       },
     )
-    .expect("test window")
-    .0
+    .detach_and_log_err(cx);
   });
 
-  let app = built.expect("the view was built");
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+  while built.borrow().is_none() {
+    assert!(
+      std::time::Instant::now() < deadline,
+      "the test window never opened"
+    );
+    cx.dispatcher.tick(false);
+    std::thread::sleep(std::time::Duration::from_millis(1));
+  }
+
+  let (handle, app) = built.borrow_mut().take().expect("the test window opened");
   (app, VisualTestContext::from_window(handle, cx))
 }
 

@@ -9,7 +9,7 @@
 > 2. 新增/删除模块、改变不变量、修掉一个坑 → 同步改这里,并写上是哪个测试盯着的.
 > 3. 不写教程,不写营销语.读者是模型,它只需要边界条件.
 >
-> 最后同步:2026-12-01(标题栏重排:去掉 Peek 字标,路径居中成为拖拽区,视图与分隔符收进左侧 `表格 ▾`;`cargo test -p peek` 89 项全绿时的状态).
+> 最后同步:2026-12-12(gpui-kit 升到 0.13 → 开窗改异步、工具链下限提到 rustc 1.100;搜索结束归还驻留页 `mem::trim_working_set`;`cargo test -p peek` 119 lib + 1 集成全绿时的状态).
 
 ---
 
@@ -17,10 +17,10 @@
 
 Peek 是一个 Windows 桌面大文件文本查看器(GB 级日志),单个 GPUI 原生进程.**不是 Electron、不是 WebView、不是 Tauri**--那个版本已在 2026-11-29 全量删除(`src-tauri/`、React 前端、`package.json` 都进了 git 历史).看到的任何"前端/`pnpm`/`vite`/`tauri.conf.json`"叙述,除 `docs/` 下两份历史迁移方案外,都属过时信息.
 
-- 语言/框架:Rust edition 2024,**gpui-kit 0.11**(内部锁 `gpui-pre 0.3.14`)+ gpui-component 组件
-- `rust-version = 1.91`;工作区 `resolver = "2"`
+- 语言/框架:Rust edition 2024,**gpui-kit 0.13**(内部锁 `gpui-pre 0.3.16`)+ gpui-component 组件
+- `rust-version = 1.100`--`gpui-pre-macros` 用了 unstable 的 `trim_prefix_suffix`,1.95 上直接 `error[E0658]`,所以**工具链有下限**:`rustc --version` 不够就先 `rustup default stable`(本机 1.100.1 已装,默认却钉在 1.95,仓库里用 `rustup override set stable` 指过去);工作区 `resolver = "2"`
 - 只有 Windows 实测过.macOS / Linux 有代码分支但**未验证**
-- 无 CI、无安装器、无 `cargo-packager`(`build.rs` 有,只用于嵌图标,见 §3)
+- Windows 有发布链路(`.github/workflows/release.yml` + `installer/peek.nsi`,推 `v*` tag);没有 `cargo-packager`,`build.rs` 只用于嵌图标(见 §3)
 
 ---
 
@@ -28,10 +28,11 @@ Peek 是一个 Windows 桌面大文件文本查看器(GB 级日志),单个 GPUI 
 
 | 要做的事 | 命令 |
 |---|---|
+| 先看工具链 | `rustc --version`(必须 ≥ 1.100,否则解析期就报错) |
 | 运行(开发) | `cargo run -p peek` |
 | 带文件启动 | `cargo run -p peek -- "D:\logs\big.log"` |
 | 开日志 | `RUST_LOG=debug cargo run -p peek`(bash)/ `$env:RUST_LOG="debug"`(PowerShell) |
-| 全部测试 | `cargo test -p peek`(120 项,约 0.4s) |
+| 全部测试 | `cargo test -p peek`(119 lib + 1 集成,约 0.5s) |
 | 单个测试 | `cargo test -p peek --lib ensure_range` |
 | 增量编译耗时 | 约 10 秒,时间基本花在链接 |
 
@@ -60,7 +61,7 @@ crates/large-text-core/     纯文件引擎:零 UI、零 GPUI 依赖(edition 202
   src/replacer.rs             流式替换
   src/encoding_utils.rs       UTF-16 换行判定等
 crates/peek-app/            GPUI 应用(包名 peek,edition 2024)
-  src/main.rs                 进程入口:日志、窗口、键位、托盘;`#![windows_subsystem = "windows"]` 让双击 exe 不再挂一个黑窗口(从终端启动仍继承 stderr,`RUST_LOG` 照常可见)
+  src/main.rs                 进程入口:日志、窗口、键位、托盘;`#![windows_subsystem = "windows"]` 让双击 exe 不再挂一个黑窗口(从终端启动仍继承 stderr,`RUST_LOG` 照常可见).**开窗是异步的**(0.13 的 `open_window` 返回 `Task`),`platform::boot` 与启动文件都写在 `cx.spawn` 的续体里
   src/lib.rs                  模块导出、actions! 声明、Focusable/Render
   src/app.rs                  PeekApp 全部状态 + 开文件/取窗/标签/标题 + 表格状态
   src/csv.rs                  CSV 列模型:分隔符识别、RFC 4180 切分、列宽/数字列采样、筛选条件解析
@@ -70,6 +71,7 @@ crates/peek-app/            GPUI 应用(包名 peek,edition 2024)
   src/actions.rs              面板开关、搜索、跳转、换编码、替换 + Matcher
   src/session.rs              FileSession/SessionStore、行边界、流式替换、格式化
   src/text_ops.rs             原 8 个 tauri command 的纯函数版 + resolve_path
+  src/mem.rs                  整文件扫描结束后归还驻留页:`trim_working_set()` → Windows `EmptyWorkingSet`(见 §9 坑 13)
   src/assets.rs               资源源:kit 默认图标之外再补四个(双箭头/跳到行/漏斗/书签)
   icons/ui/                   上述四个 lucide SVG 的原件
   src/views/main_view.rs      自绘标题栏(路径/动作/两个下拉/窗口按钮)、标签条、行网格、结果条、状态栏
@@ -216,7 +218,8 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 
 ## 8. 测试约定
 
-- 用 `gpui_kit::open_window` 建窗口,**不要** `TestAppContext::add_window_view`--后者不注册 per-window component state,任何对话框都会 panic("component window state is missing").
+- 用 `gpui_kit::open_window` 建窗口,**不要** `TestAppContext::add_window_view`--后者不注册 per-window component state,任何对话框都会 panic("component window state is missing").0.13 起它是**异步**的:`views::tests::boot()` 把 `(window.window_handle(), view)` 回填进 `Rc<RefCell<_>>`,再用 `cx.dispatcher.tick(false)` 循环等到填上.
+- **不要对 `Task` 用 `block_on`**:测试调度器会直接 `panic!("Parking forbidden")`.要等异步结果就 tick 循环(带 10s 死线),或者走 `settle()`.
 - `settle(app, cx, pred)`:后台读取跑在真实线程上,靠 `tick(false)` + 5ms sleep 给墙钟时间.判断条件不成立超过 10s 直接断言失败.
 - `drain(cx)`:有上限的 tick 循环(300),返回"干过活的 tick 数".**livelock 会断言失败,不会挂死.**
 - **不要用 `VisualTestContext::run_until_parked()`**.本应用有持续重绘,它可能永不返回(历史上把整个套件挂了 14 分钟才被杀).
@@ -290,13 +293,18 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 → 守卫:scrim 加 `.occlude()`(`HitboxBehavior::BlockMouse`),命中的 hitbox 列表在 scrim 处截断;顺带菜单打开期间网格也不再有 hover.
 → 测试:`views::tests::picking_a_delimiter_does_not_press_the_cell_beneath_the_menu`(用宽列让菜单项正压在单元格上;点完后断言 `table.selection == None` 且 `painted_quads` 里没有 `selection_wash`).去掉 `.occlude()` 立即失败在 `table.selection`.
 
+**坑 13:查过一次 GB 级文件后,内存一直占着,只有关应用才降.**
+`search_whole_file` 的计数阶段把整份文件从头扫到尾,每一页都经 `FileSession` 的 mmap 读进**工作集**;而映射跟标签页同寿,Windows 在内存宽裕时又不会主动裁剪,于是任务管理器里那几百 MB 一直挂着,直到关标签页或退进程.实测 512MB 文件扫一遍:工作集 82MB → 607MB,**私有内存只涨 12MB**——是文件页,不是堆泄漏.另一路 24 线程 ×(4MB 批次 + 4MB string)是峰值,释放后回落(私有 +192MB → 回到基线).
+→ 守卫:`text_ops::search_file` 的两个出口(0 命中提前返回、正常返回)各调一次 `mem::trim_working_set()`(`EmptyWorkingSet`).页之后从 standby 软故障回来,不读磁盘,所以滚动不会卡.
+→ **无测试**:工作集是进程级 OS 状态,`cargo test` 摸不到.回归方式是真跑一次 `cargo run -p peek`,搜一个大文件,再看任务管理器;删掉那次调用,内存立刻回到"只增不减".连带结论:**别把整文件扫描塞进会长期驻留的会话里**,统计类功能(已删的列统计)就是踩这个才删的.
+
 ---
 
 ## 10. 代码风格硬约束
 
-- **2 空格缩进**,行长不硬性(现存最长约 118 列).仓库**没有** `rustfmt.toml`,而 rustfmt 默认 4 空格--`cargo fmt --check` 现在会吐出 7000+ 行 diff.**不要跑 `cargo fmt`**,那会把整个仓库重排成噪音.
+- **2 空格缩进**,行长不硬性(现存最长约 118 列).仓库**有** `rustfmt.toml`(`tab_spaces = 2`),但代码是手写风格:2026-12-12 实测 `cargo fmt --check` 在 24 个文件上仍有数千行 diff(最密集的是 `views/tests.rs`、`main_view.rs`、`app.rs`).**不要跑 `cargo fmt`**,那会把整个仓库重排成噪音.
 - 注释写"为什么"(英文),用户可见字符串用中文.已有注释里引用的旧实现(React/Tauri)是**历史对照**,不是待办.
-- 错误用 `anyhow::Result`;UI 线程不做磁盘 IO;非测试代码不 `unwrap()`(`main.rs` 开窗那一处 `expect` 是唯一例外).
+- 错误用 `anyhow::Result`;UI 线程不做磁盘 IO;非测试代码既不 `unwrap()` 也不 `expect()`(开窗失败只 `log::error!` 后返回,界面此时还不存在).
 - 平台分支:`#[cfg(windows)]` 之外**必须**留可用的 fallback,因为只有 Windows 被实测.
 - 依赖克制:目前只有 `gpui-kit`、`tray-icon`、`png`、`encoding_rs(_io)`、`regex`、`log`、`env_logger`、`anyhow`、`windows`/`raw-window-handle`,以及更新链路的 `serde`/`serde_json`/`semver`/`minisign-verify`/`ureq`;build-dependencies 只有 `embed-resource`(嵌图标).加依赖前先问一下.
 
@@ -319,6 +327,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 | 窗口系统描边(强调色 1px 线) | `platform/window.rs` 的 `remove_os_border`(由 `platform/mod.rs` 的 `boot` 在启动时调用) |
 | 工具栏/标签条/状态栏文案与按钮 | `views/main_view.rs`(`toolbar`/`tab_strip`/`status_bar`/`meta_text`) |
 | 查找耗时(计时、格式化、落点) | `find_timing.rs`(纯状态与格式)+ `actions.rs` 的 `search_whole_file` 计时 + `views/main_view.rs` 的 `status_bar`;`app.rs` 的 `status_bar_left()` |
+| 搜索后的内存归还 | `text_ops::search_file` 两个出口的 `mem::trim_working_set()`(为什么必须有,见 §9 坑 13) |
 | 某个对话框的字段与交互 | `views/find_panel.rs`(只画字段)+ `actions.rs`(`open_panel`/`close_panel` 的状态机) |
 | 快捷键 | `main.rs` 的 `bind_keys` + `lib.rs` 的 `actions!` + `main_view` 的 `on_action` |
 | 取窗/滚动策略 | `app.rs` 的 `ensure_range`、`load_window`、`window_reaches_end` |
@@ -352,8 +361,8 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 ## 13. 改完之后的验证清单
 
 ```bash
-cargo test -p peek            # 120 项,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
-cargo check -p peek --bins    # 只有一个来自 Windows 增量锁文件的环境噪音警告,不应有别的
+cargo test -p peek            # 119 lib + 1 集成,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
+cargo check -p peek --bins    # 不应有警告(profile 里的失效 package 项也算)
 cargo run -p peek -- <一个 20 行内的文件>   # 短文件路径:CPU 应立刻归零
 cargo run -p peek -- <一个 GB 级文件>       # 滚到末尾、跳行、搜索、替换
 cargo run -p peek -- <超长行文件>          # 横向滚动:行号必须固定,正文在行号右侧被裁切
@@ -365,3 +374,5 @@ cargo run -p peek                          # 关窗再启动:应恢复上次的�
 ```
 
 改动若触及 §5 的不变量或 §6 的契约,**先**补一个会失败的测试,再改实现.
+
+动到**开窗路径或启动顺序**时,`cargo test` 不算数:测试里的窗口是靠 tick 循环喂出来的,生产走真事件循环,两条路不一样,必须真跑一次 `cargo run -p peek` 看到窗口起来.

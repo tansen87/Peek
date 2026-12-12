@@ -27,16 +27,15 @@ gpui-component = { opt-level = 3 }
 gpui-base = { opt-level = 3 }
 gpui-kit = { opt-level = 3 }
 gpui-kit-assets = { opt-level = 3 }
-rustybuzz = { opt-level = 3 }
 taffy = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
 
 [workspace.dependencies]
 anyhow = "^1.0"
-encoding_rs = "^0.8"
-memmap2 = "^0.9"
+encoding_rs = "^0.8.44"
+memmap2 = "^0.9.12"
 minisign-verify = "0.3"
-regex = "^1.12"
+regex = "^1.13.2"
 semver = "^1"
 serde = { version = "^1", features = ["derive"] }
 serde_json = "^1"

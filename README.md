@@ -83,7 +83,7 @@ Windows x64 从 [Releases](https://github.com/tansen87/Peek/releases/latest) 下
 
 > 用 AI 改这个仓库前,先让它读 [`docs/index.md`](./docs/index.md):那里有目录地图、状态不变量、引擎契约、踩过的坑和验证清单。
 
-环境:Rust ≥ 1.91(见 `crates/peek-app/Cargo.toml` 的 `rust-version`)。前端已随 Tauri 一起移除,整个应用是一个 GPUI 进程,没有 `pnpm dev` / `tauri dev` 这层壳。
+环境:**Rust ≥ 1.100**(见 `crates/peek-app/Cargo.toml` 的 `rust-version`)。gpui-kit 0.13 的宏用到 unstable 特性 `trim_prefix_suffix`,1.95 上会 `error[E0658]`——工具链不够就先 `rustup default stable`。前端已随 Tauri 一起移除,整个应用是一个 GPUI 进程,没有 `pnpm dev` / `tauri dev` 这层壳。
 
 ### 运行
 
