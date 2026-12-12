@@ -182,6 +182,9 @@ pub fn search_file(
   }
 
   if total_matches == 0 {
+    // The count pass already walked the whole file, so the pages are resident
+    // even though there is nothing to show for them.
+    crate::mem::trim_working_set();
     return Ok((0, Vec::new()));
   }
 
@@ -210,6 +213,11 @@ pub fn search_file(
       _ => {}
     }
   }
+
+  // Both phases read the whole file through the session's mapping, so a GB file
+  // leaves a GB of resident pages behind and nothing ever asks for them back.
+  // Do it here rather than in the view: every caller pays the same cost.
+  crate::mem::trim_working_set();
 
   Ok((total_matches, matches))
 }
