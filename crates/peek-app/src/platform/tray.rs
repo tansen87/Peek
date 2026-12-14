@@ -64,7 +64,7 @@ pub fn tray_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
   let bytes = include_bytes!("../../icons/32x32.png");
   let decoder = png::Decoder::new(std::io::Cursor::new(bytes.as_slice()));
   let mut reader = decoder.read_info().ok()?;
-  let mut buf = vec![0; reader.output_buffer_size()];
+  let mut buf = vec![0; reader.output_buffer_size()?];
   let info = reader.next_frame(&mut buf).ok()?;
   buf.truncate(info.buffer_size());
 

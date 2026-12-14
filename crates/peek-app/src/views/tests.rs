@@ -2436,7 +2436,7 @@ fn escape_closes_the_dropdown_before_the_strip(cx: &mut TestAppContext) {
 /// Every icon the title bar asks for has to be in the bundled set: a missing
 /// path draws nothing and GPUI does not log it outside debug builds.
 #[gpui_kit::test]
-fn the_title_bar_icons_are_bundled(cx: &mut TestAppContext) {
+fn the_title_bar_icons_are_bundled(_cx: &mut TestAppContext) {
   use gpui_kit::AssetSource as _;
   for icon in [
       UiIcon::FolderOpen,

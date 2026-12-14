@@ -3,7 +3,7 @@ name = "peek"
 version = "0.1.2"
 edition = "2024"
 rust-version = "1.100"
-description = "Peek - a fast large-text viewer"
+description = "A fast large-text viewer"
 license = "MIT"
 default-run = "peek"
 
@@ -16,13 +16,13 @@ name = "peek"
 path = "src/main.rs"
 
 [dependencies]
-gpui-kit = "0.13.0"
+gpui-kit = "1.0.0"
 anyhow = { workspace = true }
 encoding_rs = { workspace = true }
 encoding_rs_io = "0.1.7"
 log = "0.4"
 minisign-verify = { workspace = true }
-png = "0.17"
+png = "0.18.1"
 regex = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
@@ -34,14 +34,14 @@ large-text-core = { path = "../large-text-core" }
 # `libappindicator` (the default) links `gtk-3` on Linux. Windows and macOS
 # need no Linux backend, so it stays off; a Linux build must add either the
 # `ksni` feature here or the `libappindicator` backend.
-tray-icon = { version = "0.27", default-features = false }
+tray-icon = { version = "0.28.0", default-features = false }
 
 [build-dependencies]
 embed-resource = "3.0"
 
 [dev-dependencies]
 tempfile = { workspace = true }
-gpui-kit = { version = "0.13.0", features = ["test-support"] }
+gpui-kit = { version = "1.0.0", features = ["test-support"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [
