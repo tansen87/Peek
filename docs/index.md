@@ -9,7 +9,7 @@
 > 2. 新增/删除模块、改变不变量、修掉一个坑 → 同步改这里,并写上是哪个测试盯着的.
 > 3. 不写教程,不写营销语.读者是模型,它只需要边界条件.
 >
-> 最后同步:2026-12-12(gpui-kit 升到 0.13 → 开窗改异步、工具链下限提到 rustc 1.100;搜索结束归还驻留页 `mem::trim_working_set`;`cargo test -p peek` 121 lib + 1 集成全绿时的状态).
+> 最后同步:2026-12-14(gpui-kit 升到 0.13 → 开窗改异步、工具链下限提到 rustc 1.100;搜索结束归还驻留页 `mem::trim_working_set`;标题弹层自加 `.occlude()` 修掉"卡片里的按钮全是死键",见 §9 坑 15;`cargo test -p peek` 122 lib + 1 集成全绿时的状态).
 
 ---
 
@@ -32,7 +32,7 @@ Peek 是一个 Windows 桌面大文件文本查看器(GB 级日志),单个 GPUI 
 | 运行(开发) | `cargo run -p peek` |
 | 带文件启动 | `cargo run -p peek -- "D:\logs\big.log"` |
 | 开日志 | `RUST_LOG=debug cargo run -p peek`(bash)/ `$env:RUST_LOG="debug"`(PowerShell) |
-| 全部测试 | `cargo test -p peek`(121 lib + 1 集成,约 0.5s) |
+| 全部测试 | `cargo test -p peek`(122 lib + 1 集成,约 2.5s) |
 | 单个测试 | `cargo test -p peek --lib ensure_range` |
 | 增量编译耗时 | 约 10 秒,时间基本花在链接 |
 
@@ -181,7 +181,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
   - D 段 = `编码 ▾` + 主题 + 三个窗口按钮 46×35,`WindowControlArea::{Min,Max,Close}`,关闭 hover 用 `danger`;点击处理只是非 Windows 平台的兜底,Windows 上走系统.
   - **路径居中的做法**:拖拽区 `justify_center`,里面的路径块 `min_w_0` 按内容宽度收缩;`the_title_bar_holds_everything_in_one_row` 断言路径块中心与拖拽区中心相差 <1px,且顺序是 动作 → 表格▾ → 路径 → 编码 → 主题.
   - **窗口没有系统描边**:系统开着「强调色用于标题栏和窗口边框」时,Windows 会给带原生边框的窗口描一圈 1px 强调色线(浅色下是一条蓝线,出现在左/右/下边缘).`platform::boot` 启动时调 `platform::window::remove_os_border`:Win11 用 `DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE`;该属性在 Win10 上调用失败,退回 `DWMWA_NCRENDERING_POLICY = DWMNCRP_DISABLED`(代价见 §12).窗口缩放命中由 GPUI 自己的 `WM_NCHITTEST` 算,不依赖 DWM 的非客户区渲染.
-  - **下拉是 `deferred` 之外的普通绝对层**:触发器在 prepaint 里用 `canvas` 记下自己的窗口坐标(`title_anchors`),弹层由根视图按这个坐标 `absolute().left(x).top(TITLE_BAR_HEIGHT+2)`,因为它是根节点的最后一个子节点,所以画在网格之上.`title_menu` 打开时根节点还插一层 `title-menu-scrim`(从 36px 往下,带 `.occlude()`),点别处就关,且点击/悬停都不会漏到下面的网格(§9 坑 12).
+  - **下拉是 `deferred` 之外的普通绝对层**:触发器在 prepaint 里用 `canvas` 记下自己的窗口坐标(`title_anchors`),弹层由根视图按这个坐标 `absolute().left(x).top(TITLE_BAR_HEIGHT+2)`,因为它是根节点的最后一个子节点,所以画在网格之上.`title_menu` 打开时根节点还插一层 `title-menu-scrim`(从 36px 往下,带 `.occlude()`),点别处就关,且点击/悬停都不会漏到下面的网格(§9 坑 12).**弹层自己也必须 `.occlude()`**:否则 scrim 在弹层底下仍算 hovered,按下就先把弹层关了,弹层里的 `Button`(click 落在 mouse-up)永远收不到(§9 坑 15).
   - 打开下拉时把焦点收回到 `focus_handle`:否则插入符可能停在查找框里,`Esc` 会被输入框自己的绑定吃掉,`close_panel` 收不到.`close_panel` 的第一件事就是关下拉,`Esc` 因此先关弹层再关条.
 - **表格模式(`ViewMode::Table`)是另一套选择模型**.`.csv`/`.tsv` 打开自动进入:表头固定 28px、行号槽用 absolute 覆盖层冻结(只读 `base_handle.offset()`,不读文件),单元格按列宽排布.
   - 表头/行号槽是**纯布局层**:表头按 `offset().x` 平移,行号槽按 `offset().y` 定位;不要在渲染里取行、读磁盘或改 `window_start`.
@@ -306,6 +306,11 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 → 测试:`text_ops::tests::search_reports_true_line_numbers_on_a_file_too_big_to_index`(12MB 宽窄混排,逐行核对行号并核对总数 110,001)、`views::tests::a_search_on_a_big_file_replaces_the_estimated_line_count`(改前 `tab.line_count` 是估算,改后是精确值)、`block_index` 的 5 个单测(跨块边界、UTF-16、前进游标).把 `block_index` 从 `search_file` 里摘掉,前两条立即失败.
 → 注意:`BlockIndex` 只在"计数 pass 覆盖了全部块"时才组装,部分覆盖一律丢弃——半张表看起来精确,比没有表更危险.
 
+**坑 15:更新卡片里所有按钮都是死键「下载更新」点了没反应.**
+scrim 的 `HitboxBehavior::BlockMouse` 只截断**它下面**的 hitbox,scrim 自己仍被算作 hovered(`Window::hit_test` 的 `hover_hitbox_count` 在最后被置成 `ids.len()`,包含这个 BlockMouse 的那个),所以它的 `on_mouse_down` 在弹层里也会触发:mouse-down 先把弹层关掉,`Button` 的 click 等到 mouse-up 时已经没有可命中的 hitbox(`div.rs` 的 click 判定是 `pending_mouse_down.is_some() && hitbox.is_hovered(window)`),`on_click` 一次都不跑.表现是卡片里的下载/安装/再次检查/取消全是死键;表格菜单看不出来,因为它的行走 `on_mouse_down`,按下那一刻就生效.
+→ 守卫:`title_popup` 的 `div().id("title-popup")` 加 `.occlude()`,命中列表在弹层处截断,scrim 不再 hovered、不再收事件;弹层内部空白因此也不会把卡片关掉,卡片外仍然靠 scrim 关.
+→ 测试:`views::tests::a_button_inside_the_title_popup_receives_the_click`(点「下载更新」必须进 `Downloading` 且卡片还开着;点卡片内部空白不关卡片;点网格行仍关卡片).去掉 `.occlude()` 立即失败在"点击「下载更新」必须真的开始下载".
+
 ---
 
 ## 10. 代码风格硬约束
@@ -369,7 +374,7 @@ render → main_view() 读 cx.theme() 与 self 状态 → uniform_list 按可见
 ## 13. 改完之后的验证清单
 
 ```bash
-cargo test -p peek            # 121 lib + 1 集成,必须全绿,且应在 1 秒内结束(挂住 = 又 livelock 了)
+cargo test -p peek            # 122 lib + 1 集成,必须全绿,且应在 3 秒内结束(挂住 = 又 livelock 了)
 cargo check -p peek --bins    # 不应有警告(profile 里的失效 package 项也算)
 cargo run -p peek -- <一个 20 行内的文件>   # 短文件路径:CPU 应立刻归零
 cargo run -p peek -- <一个 GB 级文件>       # 滚到末尾、跳行、搜索、替换
@@ -378,6 +383,7 @@ cargo run -p peek -- <一个 .csv>            # 表头/列宽、框选 Ctrl+C �
                                             # 再纵向滚几格(序号必须贴着内容)、拖横向条(表头必须跟着列左移)
 cargo run -p peek                          # 关窗再启动:应恢复上次的文件、位置、书签与视图
 # 更新链路(需要能访问 GitHub):点标题栏的刷新图标 → 检查/下载/安装;
+# 卡片里的四个按钮(检查/下载/取消/安装)都要真点一遍——它们曾是死键(§9 坑 15);
 # 离线时应显示"检查更新失败"而不是卡在"正在检查".
 ```
 

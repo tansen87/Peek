@@ -683,6 +683,10 @@ impl PeekApp {
     div()
       .id("title-popup")
       .test_support()
+      // Without this the scrim's hitbox is still "hovered" under the card, so
+      // its mouse-down closes the popup on the way to a button inside it: the
+      // button then sees its mouse-up over nothing and no `on_click` fires.
+      .occlude()
       .absolute()
       .left(left)
       .top(px(TITLE_BAR_HEIGHT + 2.))

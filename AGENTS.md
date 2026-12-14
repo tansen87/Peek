@@ -101,6 +101,7 @@ RUST_LOG=peek=debug cargo run -p peek    # 开日志
 | `Esc` 关不掉面板 | `InputState` 自己的 `escape` 绑定优先级高于作用域绑定 | 在容器上 `on_key_down` 先截 + `stop_propagation()`;打开下拉时把焦点还给 `focus_handle` |
 | 勾选框点了没反应 / 永远显示不勾 | 对话框 builder 捕获了 `open()` 那一刻的 `bool` 快照 | 每帧 `weak.upgrade()?.read(cx)` 读实时值 |
 | 选完分隔符,下面那格像被 hover | 透明 scrim 不加 `.occlude()`,点击穿透到网格 | scrim 加 `.occlude()` |
+| 弹层里的按钮点了没反应(「下载更新」等) | scrim 的 BlockMouse 只截断它**下面**的 hitbox,自己仍算 hovered,按下先把弹层关了;`Button` 的 click 在 mouse-up,弹层已没了 | 弹层自己也加 `.occlude()`;`a_button_inside_the_title_popup_receives_the_click` 钉住 |
 | 表格最右列被竖向滚动条盖住,或横向条拖到头仍差一截 | ①竖向滚动条是右缘 overlay,内容没留它;②滚动条 hitbox 是整块表格区域,比列表视口多出行号槽/表头 | 内容尾部留 `Scrollbar::width()`(行宽 + 表头右 padding);并给表格滚动条 `.scroll_size(content + 行号槽/表头)` 补偿,否则拖到头仍差 80/28px;`the_last_table_column_scrolls_clear_of_the_scrollbar` 钉住 |
 | 文本模式横滚把行号一起带走了 | 行号原本是 `uniform_list` 行的一部分,只有一个横向滚动面 | 行号由固定的 `text_gutter` 覆盖层画(列表左侧留 80px 空槽);不要放回行内;`the_text_gutter_stays_put_when_the_lines_scroll_sideways` 钉住 |
 | 查过一次 GB 级文件后内存一直占着,关闭应用才降 | 计数阶段把整份文件扫了一遍,mmap 的文件页全部进工作集;会话映射与标签页同寿,Windows 又不会主动裁剪 | `search_file` 的两个出口(0 命中提前返回、正常返回)都调 `mem::trim_working_set()`;别删。这些页之后从 standby 软故障回来,不读磁盘 |

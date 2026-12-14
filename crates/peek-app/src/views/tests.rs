@@ -2835,3 +2835,82 @@ fn a_selected_cell_does_not_hide_the_scan_readout(cx: &mut TestAppContext) {
 
   teardown(&mut cx);
 }
+
+/// A `Button` inside the title popup must receive its own click.
+///
+/// The scrim used to stay "hovered" underneath the card, so its mouse-down
+/// closed the popup before the button ever saw a mouse-up: every button in the
+/// update card looked dead (`on_click` fires on release, over the same hitbox).
+/// The card now occludes the mouse, and the assertions below are the user's
+/// two halves of that bug: the button works, and clicking outside still closes.
+#[gpui_kit::test]
+fn a_button_inside_the_title_popup_receives_the_click(cx: &mut TestAppContext) {
+  use crate::app::UpdatePhase;
+  use crate::update::UpdateInfo;
+
+  let dir = temp_dir();
+  let path = dir.path().join("popup.txt");
+  std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+
+  let (app, mut cx) = boot(cx);
+  open(&app, &mut cx, &path);
+
+  let info = UpdateInfo {
+    version: semver::Version::new(0, 2, 0),
+    notes: String::new(),
+    pub_date: None,
+    url: "http://127.0.0.1:9/Peek_0.2.0_x64-setup.exe".to_string(),
+    signature: "sig".to_string(),
+  };
+  let restore = info.clone();
+  app.update(&mut cx, |app, _| {
+    app.title_menu = Some(TitleMenu::Update);
+    app.update.phase = UpdatePhase::Available(info);
+  });
+  cx.update(|window, cx| {
+    let _ = window.draw(cx);
+  });
+  assert!(
+    cx.update(|window, _| window.try_find("update-download").is_some()),
+    "the download button is painted"
+  );
+  cx.update(|window, cx| window.click("update-download", cx));
+  app.update(&mut cx, |app, _| {
+    assert!(
+      matches!(app.update.phase, UpdatePhase::Downloading { .. }),
+      "点击「下载更新」必须真的开始下载, phase = {:?}",
+      app.update.phase
+    );
+    assert_eq!(
+      app.title_menu,
+      Some(TitleMenu::Update),
+      "点卡片内部的按钮不能把卡片一起关掉"
+    );
+  });
+
+  // Blank space inside the card is not a close target either.
+  cx.update(|window, cx| {
+    window.click_at("update-panel", gpui_kit::point(px(10.), px(10.)), cx)
+  });
+  app.update(&mut cx, |app, _| {
+    assert_eq!(
+      app.title_menu,
+      Some(TitleMenu::Update),
+      "卡片内部的空白也不该关掉卡片"
+    )
+  });
+
+  // Outside the card the scrim still closes it: the grid row under it is the
+  // click target a user would hit, and it must not leak into the row either.
+  cx.update(|window, cx| window.click(("line-text", 0usize), cx));
+  app.update(&mut cx, |app, _| {
+    assert_eq!(app.title_menu, None, "点卡片以外的地方仍然关掉卡片")
+  });
+
+  // Park the phase so the background attempt lands as a no-op and the 100 ms
+  // heartbeat stops before the window goes away.
+  app.update(&mut cx, |app, _| app.update.phase = UpdatePhase::Available(restore));
+  std::thread::sleep(std::time::Duration::from_millis(150));
+  cx.dispatcher.tick(false);
+  teardown(&mut cx);
+}
